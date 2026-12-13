@@ -78,7 +78,7 @@ def convert_dora_magnitude_to_comfy(
 def convert_comfy_dora_scale_to_internal(
     state_dict: Mapping[str, torch.Tensor],
 ) -> dict[str, torch.Tensor]:
-    """Convert ComfyUI/LyCORIS DoRA scale entries to ai-toolkit magnitude format."""
+    """Restore DoRA scales as LoRA magnitudes or native LoKr scale tensors."""
     converted = _new_mapping_like(state_dict)
 
     for key, value in state_dict.items():
@@ -87,13 +87,23 @@ def convert_comfy_dora_scale_to_internal(
 
         if key.endswith(DORA_SCALE_SUFFIX):
             prefix = key[: -len(DORA_SCALE_SUFFIX)]
-            output_key = f"{prefix}{MAGNITUDE_SUFFIX}"
             if value.ndim == 0 or any(dim != 1 for dim in value.shape[1:]):
                 raise ValueError(
                     "DoRA scale must have shape [out, 1, ...], "
                     f"got {tuple(value.shape)}"
                 )
-            output_value = value.reshape(value.shape[0])
+
+            # LoKr stores dora_scale with its broadcast dimensions intact.
+            # Check each module independently, including factorized LoKr weights.
+            is_lokr = (
+                f"{prefix}.lokr_w1" in state_dict or f"{prefix}.lokr_w1_a" in state_dict
+            )
+            if is_lokr:
+                if f"{prefix}{MAGNITUDE_SUFFIX}" in state_dict:
+                    raise ValueError(f"Duplicate DoRA keys for LoKr module: {prefix}")
+            else:
+                output_key = f"{prefix}{MAGNITUDE_SUFFIX}"
+                output_value = value.reshape(value.shape[0])
 
         if output_key in converted:
             raise ValueError(

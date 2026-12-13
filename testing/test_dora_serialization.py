@@ -84,6 +84,46 @@ class DoRASerializationTest(unittest.TestCase):
             original[f"{prefix}.magnitude"],
         )
 
+    def test_mixed_lokr_and_lora_dora_round_trip(self):
+        original = OrderedDict(
+            {
+                "linear.dora_scale": torch.randn(8, 1),
+                "linear.lokr_w1": torch.randn(4, 4),
+                "linear.lokr_w2": torch.randn(2, 2),
+                "conv.lokr_w1_a": torch.randn(4, 1),
+                "conv.lokr_w1_b": torch.randn(1, 4),
+                "conv.lokr_w2": torch.randn(2, 2, 3, 3),
+                "conv.dora_scale": torch.randn(8, 1, 1, 1),
+                "proj.lora_B.weight": torch.randn(8, 2),
+                "proj.magnitude": torch.randn(8),
+            }
+        )
+
+        restored = convert_comfy_dora_scale_to_internal(
+            convert_dora_magnitude_to_comfy(original)
+        )
+
+        self.assertIsInstance(restored, OrderedDict)
+        self.assertEqual(list(restored), list(original))
+        for key, value in original.items():
+            torch.testing.assert_close(restored[key], value, rtol=0, atol=0)
+
+    def test_lokr_rejects_invalid_or_duplicate_dora_scale(self):
+        state = {"linear.lokr_w1": torch.randn(4, 4)}
+        with self.assertRaisesRegex(ValueError, "shape"):
+            convert_comfy_dora_scale_to_internal(
+                {**state, "linear.dora_scale": torch.randn(8, 2)}
+            )
+
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            convert_comfy_dora_scale_to_internal(
+                {
+                    **state,
+                    "linear.dora_scale": torch.randn(8, 1),
+                    "linear.magnitude": torch.randn(8),
+                }
+            )
+
     def test_invalid_or_duplicate_scale_is_rejected(self):
         prefix = "diffusion_model.blocks.0.self_attn.v_proj"
         with self.assertRaisesRegex(ValueError, "shape"):
