@@ -1,5 +1,5 @@
 import math
-import os
+import weakref
 from typing import Optional, Union, List, Type
 
 import torch
@@ -9,6 +9,7 @@ from torch import nn
 from transformers import CLIPTextModel
 from torch.nn import functional as F
 from toolkit.network_mixins import ToolkitNetworkMixin, ToolkitModuleMixin, ExtractableModuleMixin
+from toolkit.util.layer_filter import LayerFilter
 
 # diffusers specific stuff
 LINEAR_MODULES = [
@@ -33,12 +34,12 @@ class LoConSpecialModule(ToolkitModuleMixin, LoConModule, ExtractableModuleMixin
             use_bias=False,
             **kwargs,
     ):
-        """ if alpha == 0 or None, alpha is rank (no scaling). """
         # call super of super
         ToolkitModuleMixin.__init__(self, network=network)
         torch.nn.Module.__init__(self)
         self.lora_name = lora_name
         self.lora_dim = lora_dim
+        self.full_rank = False
         self.cp = False
 
         # check if parent has bias. if not force use_bias to False
@@ -93,11 +94,7 @@ class LoConSpecialModule(ToolkitModuleMixin, LoConModule, ExtractableModuleMixin
         self.rank_dropout = rank_dropout
         self.module_dropout = module_dropout
 
-        if type(alpha) == torch.Tensor:
-            alpha = float(alpha.detach().float().item())
-        alpha = lora_dim if alpha is None or alpha == 0 else alpha
-        self._set_runtime_scale(float(alpha) / self.lora_dim)
-        self.register_buffer('alpha', torch.tensor(alpha))  # 定数として扱える
+        self._init_lora_alpha(alpha)
 
         # same as microsoft's
         torch.nn.init.kaiming_uniform_(self.lora_down.weight, a=math.sqrt(5))
@@ -154,7 +151,7 @@ class LycorisSpecialNetwork(ToolkitNetworkMixin, LycorisNetwork):
             unet,
             multiplier: float = 1.0,
             lora_dim: int = 4,
-            alpha: float = 1,
+            alpha: Optional[float] = None,
             dropout: Optional[float] = None,
             rank_dropout: Optional[float] = None,
             module_dropout: Optional[float] = None,
@@ -168,6 +165,12 @@ class LycorisSpecialNetwork(ToolkitNetworkMixin, LycorisNetwork):
             use_text_encoder_2: bool = True,
             use_bias: bool = False,
             is_lorm: bool = False,
+            exclude_layer_groups: Optional[List[str]] = None,
+            ignore_if_contains=None,
+            target_lin_modules=None,
+            base_model=None,
+            transformer_only=False,
+            network_type="lycoris",
             **kwargs,
     ) -> None:
         # call ToolkitNetworkMixin super
@@ -180,6 +183,21 @@ class LycorisSpecialNetwork(ToolkitNetworkMixin, LycorisNetwork):
         )
         # call the parent of the parent LycorisNetwork
         torch.nn.Module.__init__(self)
+
+        self.network_type = network_type
+        self.is_pixart = kwargs.get("is_pixart", False)
+        self.peft_format = any(kwargs.get(k) for k in ("peft_format", "is_transformer", "is_flux", "is_v3", "is_lumina2"))
+        self.base_model_ref = weakref.ref(base_model) if base_model is not None else None
+        layer_filter = LayerFilter(
+            exclude_layer_groups, ignore_if_contains, base_model,
+            sd3=kwargs.get("is_v3"), lumina2=kwargs.get("is_lumina2"),
+        )
+        block_names = None
+        if transformer_only and self.peft_format:
+            if base_model is not None:
+                block_names = base_model.get_transformer_block_names()
+            if block_names is None:
+                block_names = ["blocks", "layers", "noise_refiner", "context_refiner"]
 
         # LyCORIS unique stuff
         if dropout is None:
@@ -207,11 +225,7 @@ class LycorisSpecialNetwork(ToolkitNetworkMixin, LycorisNetwork):
         elif self.conv_lora_dim == 0:
             print('Disable conv layer')
 
-        self.alpha = alpha
-        self.conv_alpha = float(conv_alpha)
-        if self.conv_lora_dim and self.alpha != self.conv_alpha:
-            print('Apply different alpha value for conv layer')
-            print(f'Conv alpha: {conv_alpha}, Linear alpha: {alpha}')
+        self._set_lora_defaults(alpha, conv_alpha)
 
         if 1 >= dropout >= 0:
             print(f'Use Dropout value: {dropout}')
@@ -224,114 +238,34 @@ class LycorisSpecialNetwork(ToolkitNetworkMixin, LycorisNetwork):
                 prefix,
                 root_module: torch.nn.Module,
                 target_replace_modules,
-                target_replace_names=[]
         ) -> List[network_module]:
-            print('Create LyCORIS Module')
             loras = []
-            # remove this
-            named_modules = root_module.named_modules()
-            # add a few to tthe generator
-
-            for name, module in named_modules:
+            for name, module in root_module.named_modules():
                 module_name = module.__class__.__name__
-                if module_name in target_replace_modules:
-                    if module_name in self.MODULE_ALGO_MAP:
-                        algo = self.MODULE_ALGO_MAP[module_name]
-                    else:
-                        algo = network_module
-                    for child_name, child_module in module.named_modules():
-                        lora_name = prefix + '.' + name + '.' + child_name
-                        lora_name = lora_name.replace('.', '_')
-                        if lora_name.startswith('lora_unet_input_blocks_1_0_emb_layers_1'):
-                            print(f"{lora_name}")
-
-                        if child_module.__class__.__name__ in LINEAR_MODULES and lora_dim > 0:
-                            lora = algo(
-                                lora_name, child_module, self.multiplier,
-                                self.lora_dim, self.alpha,
-                                self.dropout, self.rank_dropout, self.module_dropout,
-                                use_cp,
-                                network=self,
-                                parent=module,
-                                use_bias=use_bias,
-                                **kwargs
-                            )
-                        elif child_module.__class__.__name__ in CONV_MODULES:
-                            k_size, *_ = child_module.kernel_size
-                            if k_size == 1 and lora_dim > 0:
-                                lora = algo(
-                                    lora_name, child_module, self.multiplier,
-                                    self.lora_dim, self.alpha,
-                                    self.dropout, self.rank_dropout, self.module_dropout,
-                                    use_cp,
-                                    network=self,
-                                    parent=module,
-                                use_bias=use_bias,
-                                    **kwargs
-                                )
-                            elif conv_lora_dim > 0:
-                                lora = algo(
-                                    lora_name, child_module, self.multiplier,
-                                    self.conv_lora_dim, self.conv_alpha,
-                                    self.dropout, self.rank_dropout, self.module_dropout,
-                                    use_cp,
-                                    network=self,
-                                    parent=module,
-                                    use_bias=use_bias,
-                                    **kwargs
-                                )
-                            else:
-                                continue
-                        else:
-                            continue
-                        loras.append(lora)
-                elif name in target_replace_names:
-                    if name in self.NAME_ALGO_MAP:
-                        algo = self.NAME_ALGO_MAP[name]
-                    else:
-                        algo = network_module
-                    lora_name = prefix + '.' + name
-                    lora_name = lora_name.replace('.', '_')
-                    if module.__class__.__name__ == 'Linear' and lora_dim > 0:
-                        lora = algo(
-                            lora_name, module, self.multiplier,
-                            self.lora_dim, self.alpha,
-                            self.dropout, self.rank_dropout, self.module_dropout,
-                            use_cp,
-                            parent=module,
-                            network=self,
-                            use_bias=use_bias,
-                            **kwargs
-                        )
-                    elif module.__class__.__name__ == 'Conv2d':
-                        k_size, *_ = module.kernel_size
-                        if k_size == 1 and lora_dim > 0:
-                            lora = algo(
-                                lora_name, module, self.multiplier,
-                                self.lora_dim, self.alpha,
-                                self.dropout, self.rank_dropout, self.module_dropout,
-                                use_cp,
-                                network=self,
-                                parent=module,
-                                use_bias=use_bias,
-                                **kwargs
-                            )
-                        elif conv_lora_dim > 0:
-                            lora = algo(
-                                lora_name, module, self.multiplier,
-                                self.conv_lora_dim, self.conv_alpha,
-                                self.dropout, self.rank_dropout, self.module_dropout,
-                                use_cp,
-                                network=self,
-                                parent=module,
-                                use_bias=use_bias,
-                                **kwargs
-                            )
-                        else:
-                            continue
+                if module_name not in target_replace_modules:
+                    continue
+                algo = self.MODULE_ALGO_MAP.get(module_name, network_module)
+                for child_name, child in module.named_modules():
+                    kind = child.__class__.__name__
+                    if kind in LINEAR_MODULES or (kind in CONV_MODULES and child.kernel_size[0] == 1 and lora_dim > 0):
+                        dim, child_alpha = self.lora_dim, self.alpha
+                    elif kind in CONV_MODULES:
+                        dim, child_alpha = self.conv_lora_dim, self.conv_alpha
                     else:
                         continue
-                    loras.append(lora)
+                    if dim <= 0:
+                        continue
+                    clean_name = ".".join(part for part in (prefix, name, child_name) if part)
+                    if root_module is unet and block_names is not None and not any(b in clean_name for b in block_names):
+                        continue
+                    if layer_filter.excludes(clean_name):
+                        continue
+                    lora_name = clean_name.replace(".", "$$" if self.peft_format else "_")
+                    loras.append(algo(
+                        lora_name, child, self.multiplier, dim, child_alpha,
+                        self.dropout, self.rank_dropout, self.module_dropout, use_cp,
+                        network=self, parent=module, use_bias=use_bias, **kwargs
+                    ))
             return loras
 
         if network_module == GLoRAModule:
@@ -364,11 +298,16 @@ class LycorisSpecialNetwork(ToolkitNetworkMixin, LycorisNetwork):
                 ))
         print(f"create LyCORIS for Text Encoder: {len(self.text_encoder_loras)} modules.")
         if self.train_unet:
-            self.unet_loras = create_modules(LycorisSpecialNetwork.LORA_PREFIX_UNET, unet,
-                                             LycorisSpecialNetwork.UNET_TARGET_REPLACE_MODULE)
+            targets = target_lin_modules
+            if targets is None:
+                targets = [type(unet).__name__] if self.peft_format else self.UNET_TARGET_REPLACE_MODULE
+            prefix = "transformer" if self.peft_format else self.LORA_PREFIX_UNET
+            self.unet_loras = create_modules(prefix, unet, targets)
         else:
             self.unet_loras = []
         print(f"create LyCORIS for U-Net: {len(self.unet_loras)} modules.")
+        self._log_lora_scales("Created")
+        layer_filter.report(len(self.unet_loras) + len(self.text_encoder_loras))
 
         self.weights_sd = None
 

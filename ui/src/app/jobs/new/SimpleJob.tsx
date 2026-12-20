@@ -27,6 +27,7 @@ import { handleModelArchChange } from './utils';
 import { IoFlaskSharp } from 'react-icons/io5';
 import { isMac } from '@/helpers/basic';
 import CaptionSettings from './CaptionSettings';
+import LayerExclusions from './LayerExclusions';
 import { captionSettingsErrors } from './captionConfig';
 
 const WARMUP_LR_SCHEDULERS = new Set(['constant_with_warmup', 'cosine_with_warmup']);
@@ -36,8 +37,6 @@ const BETA_OPTIMIZERS = new Set([
   'adam', 'adamw', 'adamw_fused', 'adamw8bit', 'adam8bit', 'lion', 'lion8bit',
   'prodigyopt', 'prodigy8bit', 'ademamix8bit',
 ]);
-
-const parseLayers = (text: string) => text.split(',').map(layer => layer.trim()).filter(Boolean);
 
 type Props = {
   jobConfig: JobConfig;
@@ -229,13 +228,7 @@ export default function SimpleJob({
   const trainResolutionCount = new Set(datasets.filter(ds => !ds.is_reg).flatMap(ds => ds.resolution)).size;
   const optimizer = (train.optimizer ?? 'adamw').toLowerCase();
   const betas = train.optimizer_params?.betas;
-  const excludedLayers = network?.network_kwargs?.ignore_if_contains ?? [];
-  // Retain a trailing comma or space while typing, but only store actual layer names.
-  const [layerDraft, setLayerDraft] = useState('');
   const [emptyBetaIdx, setEmptyBetaIdx] = useState<number | null>(null);
-  const layerText = parseLayers(layerDraft).join(',') === excludedLayers.join(',')
-    ? layerDraft
-    : excludedLayers.join(', ');
 
   let numDatasetCols = 4;
   let numSampleTopCols = 4;
@@ -693,20 +686,26 @@ export default function SimpleJob({
                 />
                 <NumberInput
                   label="Linear Alpha"
-                  value={network?.linear_alpha ?? null}
-                  onChange={value => setJobConfig(value, 'config.process[0].network.linear_alpha')}
+                  value={network?.linear_alpha ?? network?.alpha ?? null}
+                  onChange={value => {
+                    setJobConfig(value ?? undefined, 'config.process[0].network.linear_alpha');
+                    if (network?.alpha !== undefined) {
+                      setJobConfig(undefined, 'config.process[0].network.alpha');
+                    }
+                  }}
                   placeholder="Default alpha"
                   min={0}
-                  required
+                  allowEmpty
                 />
                 {!useDora && !disableSections.includes('network.conv') ? (
                   <NumberInput
                     label="Conv Rank"
                     value={jobConfig.config.process[0].network?.conv ?? null}
                     onChange={value => {
-                      console.log('onChange', value);
                       setJobConfig(value, 'config.process[0].network.conv');
-                      setJobConfig(value, 'config.process[0].network.conv_alpha');
+                      if (network?.conv_alpha == null || network.conv_alpha === network.conv) {
+                        setJobConfig(value, 'config.process[0].network.conv_alpha');
+                      }
                     }}
                     placeholder="eg. 16"
                     min={0}
@@ -715,22 +714,13 @@ export default function SimpleJob({
                 ) : null}
               </>
             )}
-            <TextInput
-              label="Target Excluded Layers"
-              value={layerText}
-              onChange={value => {
-                setLayerDraft(value);
-                setJobConfig(parseLayers(value), 'config.process[0].network.network_kwargs.ignore_if_contains');
-              }}
-              placeholder="adaln, embedder, final_layer"
-            />
-            <p className="text-xs text-gray-400">Skip layers containing any of these comma-separated substrings.</p>
             <Checkbox
               label="Transformer Only"
               checked={jobConfig.config.process[0].network?.transformer_only ?? true}
               onChange={value => setJobConfig(value, 'config.process[0].network.transformer_only')}
               docKey="network.transformer_only"
             />
+            <LayerExclusions network={network} setJobConfig={setJobConfig} />
           </Card>
           {!disableSections.includes('slider') && (
             <Card title="Slider">

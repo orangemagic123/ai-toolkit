@@ -77,6 +77,7 @@ export const defaultJobConfig: JobConfig = {
           transformer_only: true,
           network_kwargs: {
             ignore_if_contains: [],
+            exclude_layer_groups: [],
           },
         },
         save: {
@@ -155,6 +156,9 @@ export const defaultJobConfig: JobConfig = {
 export const migrateJobConfig = (jobConfig: JobConfig): JobConfig => {
   const network = jobConfig?.config?.process?.[0]?.network;
   if (network) {
+    network.network_kwargs ??= {};
+    network.network_kwargs.ignore_if_contains ??= [];
+    network.network_kwargs.exclude_layer_groups ??= [];
     const legacyDora = network.type?.toLowerCase() === 'dora';
     if (legacyDora) {
       network.type = 'lora';

@@ -180,6 +180,22 @@ class ToolkitModuleMixin:
         self.is_checkpointing = False
         self._multiplier: Union[float, list, torch.Tensor] = None
 
+    def _init_lora_alpha(self: Module, alpha, *, dora=False) -> None:
+        peft = getattr(self.network_ref(), "peft_format", False)
+        if isinstance(alpha, torch.Tensor):
+            alpha = alpha.detach().float().item()
+        if alpha is None or (alpha == 0 and not peft):
+            alpha = self.lora_dim
+        # A float buffer also accepts fractional alphas when loading into a
+        # network created with an integer rank. Legacy DoRA only saved magnitude.
+        self.register_buffer("alpha", torch.tensor(alpha, dtype=torch.float32), persistent=peft or not dora)
+        self._set_runtime_scale(float(alpha) / self.lora_dim)
+        if peft:
+            self.register_load_state_dict_post_hook(self._sync_lora_scale)
+
+    def _sync_lora_scale(self: Module, module, incompatible_keys) -> None:
+        self._set_runtime_scale(self.alpha.item() / self.lora_dim)
+
     def _set_runtime_scale(self: Module, value) -> None:
         """Keep float metadata while using a device tensor in compiled math."""
         self.scale = float(value)
@@ -537,6 +553,35 @@ class ToolkitNetworkMixin:
         # will prevent optimizer from loading as it will have double states
         self.did_change_weights = False
 
+    def _set_lora_defaults(self: Network, alpha, conv_alpha):
+        config = self.network_config
+        if alpha is None:
+            alpha = getattr(config, "linear_alpha", None)
+        # BaseSDTrainProcess also passes NetworkConfig's implicit 1.0.
+        implicit = not getattr(config, "linear_alpha_explicit", True) and alpha == config.linear_alpha
+        self._linear_alpha_is_rank = self.peft_format and (implicit or alpha is None)
+        self._conv_alpha_is_rank = conv_alpha is None or (
+            not getattr(config, "conv_alpha_explicit", True) and conv_alpha == config.conv
+        )
+        if self._linear_alpha_is_rank:
+            alpha = self.lora_dim
+        elif alpha is None:
+            alpha = 1
+        self.alpha = alpha
+        self.conv_alpha = self.conv_lora_dim if self._conv_alpha_is_rank else conv_alpha
+
+    def _log_lora_scales(self: Network, action: str):
+        scales = {"linear": set(), "conv": set()}
+        for module in self.get_all_modules():
+            if not hasattr(module, "lora_down"):
+                continue
+            kind = "conv" if isinstance(module.lora_down, nn.Conv2d) else "linear"
+            scales[kind].add((module.lora_dim, module.scale))
+        for kind, pairs in scales.items():
+            if pairs:
+                settings = ", ".join(f"{r}R / {r * s:g}A (scale={s:g})" for r, s in sorted(pairs))
+                print(f"{action} {kind} LoRA: {settings}")
+
     def get_keymap(self: Network, force_weight_mapping=False):
         use_weight_mapping = False
 
@@ -605,10 +650,14 @@ class ToolkitNetworkMixin:
 
         state_dict = self.state_dict()
         save_dict = OrderedDict()
+        peft_lora = self.peft_format and self.network_type.lower() != "lokr"
 
         # continuous NoRA trains a raw A behind a normalization. Export Norm(A) so the
         # file is an ordinary LoRA for every loader; the raw A stays in the training state.
         for module in self.get_all_modules():
+            if peft_lora and getattr(module, "scale", None) == 1:
+                # Missing alpha is the original PEFT representation of unit scale.
+                state_dict.pop(f"{module.lora_name}.alpha", None)
             if getattr(module, 'nora_mode', 'off') == 'continuous':
                 key = f"{module.lora_name}.lora_down.weight"
                 if key not in state_dict:
@@ -617,7 +666,10 @@ class ToolkitNetworkMixin:
 
         for key in list(state_dict.keys()):
             v = state_dict[key]
-            v = v.detach().clone().to("cpu").to(dtype)
+            # Alpha is scalar metadata. Rounding it to bf16 can change the
+            # effective scale on resume even with the exact training parameters.
+            save_dtype = torch.float32 if peft_lora and key.endswith(".alpha") else dtype
+            v = v.detach().clone().to("cpu").to(save_dtype)
             save_key = save_keymap[key] if key in save_keymap else key
             save_dict[save_key] = v
             del state_dict[key]
@@ -632,13 +684,8 @@ class ToolkitNetworkMixin:
         if self.peft_format:
             # lora_down = lora_A
             # lora_up = lora_B
-            # no alpha
-
             new_save_dict = {}
             for key, value in save_dict.items():
-                # lokr needs alpha
-                if key.endswith('.alpha') and self.network_type.lower() != "lokr":
-                    continue
                 new_key = key
                 new_key = new_key.replace('lora_down', 'lora_A')
                 new_key = new_key.replace('lora_up', 'lora_B')
@@ -695,7 +742,8 @@ class ToolkitNetworkMixin:
         keymap = self.get_keymap(force_weight_mapping)
         keymap = {} if keymap is None else keymap
 
-        if isinstance(file, str):
+        if isinstance(file, (str, os.PathLike)):
+            file = os.fspath(file)
             if self.base_model_ref is not None and hasattr(self.base_model_ref(), 'load_lora'):
                 # call the base model load lora method
                 weights_sd = self.base_model_ref().load_lora(file)
@@ -709,8 +757,10 @@ class ToolkitNetworkMixin:
             # probably a state dict
             weights_sd = file
         
-        if self.base_model_ref is not None:
-            weights_sd = self.base_model_ref().convert_lora_weights_before_load(weights_sd)
+        base_model = self.base_model_ref() if self.base_model_ref is not None else None
+        if base_model is not None:
+            weights_sd = base_model.convert_lora_weights_before_load(weights_sd)
+        strip_wrapper = getattr(base_model, "_strip_ai_toolkit_wrapper_prefix", None)
 
         has_dora_weights = any(
             key.endswith('.dora_scale') or key.endswith('.magnitude')
@@ -732,15 +782,15 @@ class ToolkitNetworkMixin:
             if self.peft_format:
                 # lora_down = lora_A
                 # lora_up = lora_B
-                # no alpha
-                if load_key.endswith('.alpha') and self.network_type.lower() != "lokr":
-                    continue
                 load_key = load_key.replace('lora_A', 'lora_down')
                 load_key = load_key.replace('lora_B', 'lora_up')
                 # replace all . with $$
                 load_key = load_key.replace('.', '$$')
                 load_key = load_key.replace('$$lora_down$$', '.lora_down.')
                 load_key = load_key.replace('$$lora_up$$', '.lora_up.')
+                load_key = load_key.replace('$$lora_mid$$', '.lora_mid.')
+                if load_key.endswith('$$alpha'):
+                    load_key = load_key[:-len('$$alpha')] + '.alpha'
                 # full weight modules store their delta as `.diff` / `.diff_b` (anchored at the
                 # end so this is a no-op for any non-full-weight key)
                 if load_key.endswith('$$diff'):
@@ -753,15 +803,40 @@ class ToolkitNetworkMixin:
                     load_key = load_key.replace('$$lokr_w1', '.lokr_w1')
                     load_key = load_key.replace('$$lokr_w2', '.lokr_w2')
                     load_key = load_key.replace('$$dora_scale', '.dora_scale')
-                    if load_key.endswith('$$alpha'):
-                        load_key = load_key[:-7] + '.alpha'
                 load_key = load_key.replace('$$magnitude', '.magnitude')
+                # A bare transformer can also load a checkpoint from the
+                # training wrapper (e.g. Cosmos without AnimaTrainableModel).
+                if strip_wrapper:
+                    prefix, sep, suffix = load_key.partition(".")
+                    if prefix not in self._modules:
+                        bare = strip_wrapper(prefix.replace("$$", ".")).replace(".", "$$")
+                        if bare in self._modules:
+                            load_key = bare + sep + suffix
             
             if self.network_type.lower() == "lokr":
                 # lora_transformer_transformer_blocks_7_attn_to_v.lokr_w1 to lycoris_transformer_blocks_7_attn_to_v.lokr_w1
                 load_key = load_key.replace('lycoris_', 'lora_transformer_')
 
             load_sd[load_key] = value
+
+        if self.peft_format and self.network_type.lower() != "lokr":
+            # Resolve scale before padding/truncating the factors. Only touch
+            # modules present in the file (partial/pretrained adapters are valid).
+            for module in self.get_all_modules():
+                prefix = module.lora_name
+                down = load_sd.get(f"{prefix}.lora_down.weight")
+                up = load_sd.get(f"{prefix}.lora_up.weight")
+                if down is None and up is None:
+                    continue
+                key = f"{prefix}.alpha"
+                rank = module.lora_dim
+                if key not in load_sd:
+                    load_sd[key] = torch.tensor(rank, dtype=torch.float32)
+                else:
+                    source_rank = down.shape[0] if down is not None else up.shape[1]
+                    if getattr(module, "full_rank", False):
+                        source_rank = rank
+                    load_sd[key] = load_sd[key].float().reshape(()) * (rank / source_rank)
 
         # extract extra items from state dict
         current_state_dict = self.state_dict()
@@ -820,7 +895,9 @@ class ToolkitNetworkMixin:
             print(" Attempting to load with forced keymap")
             return self.load_weights(file, force_weight_mapping=True)
 
-        info = self.load_state_dict(load_sd, False)
+        self.load_state_dict(load_sd, False)
+        if self.peft_format:
+            self._log_lora_scales("Loaded")
         self._warn_on_unnormalized_nora_load(load_sd)
         if len(extra_dict.keys()) == 0:
             extra_dict = None

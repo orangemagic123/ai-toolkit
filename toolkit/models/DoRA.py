@@ -57,7 +57,6 @@ class DoRAModule(ToolkitModuleMixin, ExtractableModuleMixin, torch.nn.Module):
         **kwargs,
     ):
         self.can_merge_in = False
-        """if alpha == 0 or None, alpha is rank (no scaling)."""
         ToolkitModuleMixin.__init__(self, network=network)
         torch.nn.Module.__init__(self)
         self.lora_name = lora_name
@@ -65,11 +64,6 @@ class DoRAModule(ToolkitModuleMixin, ExtractableModuleMixin, torch.nn.Module):
 
         if org_module.__class__.__name__ in CONV_MODULES:
             raise NotImplementedError("Convolutional layers are not supported yet")
-
-        if type(alpha) == torch.Tensor:
-            alpha = float(alpha.detach().float().item())
-        alpha = self.lora_dim if alpha is None or alpha == 0 else alpha
-        scale = float(alpha) / self.lora_dim
 
         self.multiplier: Union[float, List[float]] = multiplier
         # wrap the original module so it doesn't get weights updated
@@ -99,7 +93,7 @@ class DoRAModule(ToolkitModuleMixin, ExtractableModuleMixin, torch.nn.Module):
         if nora_mode == "init":
             apply_nora_init_(self.lora_down.weight)
 
-        self._set_runtime_scale(scale)
+        self._init_lora_alpha(alpha, dora=True)
 
         # m = Magnitude column-wise across output dimension
         weight = self.get_orig_weight()

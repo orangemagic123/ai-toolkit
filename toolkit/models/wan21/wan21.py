@@ -40,7 +40,7 @@ from diffusers.pipelines.wan.pipeline_wan import XLA_AVAILABLE
 # from ...callbacks import MultiPipelineCallbacks, PipelineCallback
 from diffusers.callbacks import MultiPipelineCallbacks, PipelineCallback
 from typing import Any, Callable, Dict, List, Optional, Union
-from toolkit.models.wan21.wan_lora_convert import convert_to_diffusers, convert_to_original
+from toolkit.models.wan21.wan_lora_convert import convert_key_to_original, convert_to_diffusers, convert_to_original
 from toolkit.models.v2.text_encoders.umt5 import UMT5TextEncoder
 from toolkit.models.v2.vae.wan import WanVAE
 from toolkit.metadata import get_meta_for_safetensors
@@ -678,6 +678,8 @@ class Wan21(BaseModel):
         if noise is None:
             raise ValueError("Noise is not provided")
         return (noise - batch.latents).detach()
+
+    _convert_diffusers_lora_key_to_comfy = staticmethod(convert_key_to_original)
 
     def convert_lora_weights_before_save(self, state_dict):
         return convert_to_original(state_dict)

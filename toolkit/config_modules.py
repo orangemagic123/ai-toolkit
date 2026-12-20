@@ -221,10 +221,16 @@ class NetworkConfig:
             self.linear: int = 4
         self.conv: int = kwargs.get('conv', None)
         self.alpha: float = kwargs.get('alpha', 1.0)
-        self.linear_alpha: float = kwargs.get('linear_alpha', self.alpha)
+        # Preserve the legacy 1.0 default for U-Nets. PEFT needs to distinguish
+        # an omitted alpha (unit scale) from an explicitly requested 1.0.
+        self.linear_alpha_explicit = any(kwargs.get(k) is not None for k in ('linear_alpha', 'alpha'))
+        self.linear_alpha: float = kwargs.get('linear_alpha')
+        if self.linear_alpha is None:
+            self.linear_alpha = self.alpha
+        self.conv_alpha_explicit = kwargs.get('conv_alpha') is not None
         self.conv_alpha: float = kwargs.get('conv_alpha', self.conv)
         self.dropout: Union[float, None] = kwargs.get('dropout', None)
-        self.network_kwargs: dict = kwargs.get('network_kwargs', {})
+        self.network_kwargs: dict = kwargs.get('network_kwargs') or {}
 
         # NoRA: normalize the LoRA down projection along the rank dim (toolkit/nora.py).
         # network_kwargs are splatted into the network, which would silently ignore it.
@@ -452,7 +458,7 @@ class TrainConfig:
         self.xformers = kwargs.get('xformers', False)
         self.sdp = kwargs.get('sdp', False)
         # see https://huggingface.co/docs/diffusers/main/optimization/attention_backends#available-backends for options
-        self.attention_backend: str = kwargs.get('attention_backend', 'native')  # native, flash, _flash_3_hub, _flash_3, 
+        self.attention_backend: str = kwargs.get('attention_backend') or 'native'
         self.train_unet = kwargs.get('train_unet', True)
         self.train_text_encoder = kwargs.get('train_text_encoder', False)
         self.train_refiner = kwargs.get('train_refiner', True)

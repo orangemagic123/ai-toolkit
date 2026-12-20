@@ -11,13 +11,14 @@ from diffusers import UNet2DConditionModel, PixArtTransformer2DModel, AuraFlowTr
 from optimum.quanto import QTensor
 from transformers import CLIPTextModel
 from toolkit.models.lokr import LokrModule
+from toolkit.util.layer_filter import LayerFilter
 
 from .config_modules import NetworkConfig
 from .lorm import count_parameters
 from .nora import NORA_MODES, NoraMode, apply_nora_init_, nora_gain
 from .network_mixins import ToolkitNetworkMixin, ToolkitModuleMixin, ExtractableModuleMixin, broadcast_and_multiply
 
-from toolkit.kohya_lora import LoRANetwork
+from toolkit.kohya_lora import LoRANetwork, get_block_index
 from toolkit.models.DoRA import DoRAModule
 from typing import TYPE_CHECKING
 
@@ -25,6 +26,20 @@ if TYPE_CHECKING:
     from toolkit.stable_diffusion_model import StableDiffusion
 
 RE_UPDOWN = re.compile(r"(up|down)_blocks_(\d+)_(resnets|upsamplers|downsamplers|attentions)_(\d+)_")
+
+
+def _block_index(name, root):
+    # A U-Net's nested transformer_blocks are indexed by their outer block.
+    if name.startswith(("lora_unet.", "unet.")):
+        index = get_block_index(name.replace(".", "_"))
+        return index if index >= 0 else None
+    match = re.search(r"\.(transformer_blocks|single_transformer_blocks|blocks|layers)\.(\d+)\.", name)
+    if match:
+        index = int(match[2])
+        if match[1] == "single_transformer_blocks":
+            index += len(getattr(root, "transformer_blocks", ()))
+        return index
+    return None
 
 
 # diffusers specific stuff
@@ -67,7 +82,6 @@ class LoRAModule(ToolkitModuleMixin, ExtractableModuleMixin, torch.nn.Module):
             **kwargs
     ):
         self.can_merge_in = True
-        """if alpha == 0 or None, alpha is rank (no scaling)."""
         ToolkitModuleMixin.__init__(self, network=network)
         torch.nn.Module.__init__(self)
         self.lora_name = lora_name
@@ -113,11 +127,7 @@ class LoRAModule(ToolkitModuleMixin, ExtractableModuleMixin, torch.nn.Module):
                 self.lora_down = torch.nn.Linear(in_dim, self.lora_dim, bias=False)
                 self.lora_up = torch.nn.Linear(self.lora_dim, out_dim, bias=use_bias)
 
-        if type(alpha) == torch.Tensor:
-            alpha = float(alpha.detach().float().item())
-        alpha = self.lora_dim if alpha is None or alpha == 0 else alpha
-        self._set_runtime_scale(float(alpha) / self.lora_dim)
-        self.register_buffer("alpha", torch.tensor(alpha))  # 定数として扱える
+        self._init_lora_alpha(alpha)
 
         # same as microsoft's
         torch.nn.init.kaiming_uniform_(self.lora_down.weight, a=math.sqrt(5))
@@ -358,7 +368,7 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
             unet,
             multiplier: float = 1.0,
             lora_dim: int = 4,
-            alpha: float = 1,
+            alpha: Optional[float] = None,
             dropout: Optional[float] = None,
             rank_dropout: Optional[float] = None,
             module_dropout: Optional[float] = None,
@@ -400,6 +410,7 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
             is_transformer: bool = False,
             base_model: 'StableDiffusion' = None,
             is_ara: bool = False,
+            exclude_layer_groups: Optional[List[str]] = None,
             **kwargs
     ) -> None:
         """
@@ -436,6 +447,9 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
         if ignore_if_contains is None:
             ignore_if_contains = []
         self.ignore_if_contains = ignore_if_contains
+        layer_filter = LayerFilter(
+            exclude_layer_groups, ignore_if_contains, base_model, sd3=is_v3, lumina2=is_lumina2
+        )
         # full_if_contains: any layer (even linear/conv) whose name matches becomes a full weight
         # module instead of a normal lora module
         if full_if_contains is None:
@@ -451,9 +465,7 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
         self.only_if_contains: Union[List, None] = only_if_contains
 
         self.lora_dim = lora_dim
-        self.alpha = alpha
         self.conv_lora_dim = conv_lora_dim
-        self.conv_alpha = conv_alpha
         self.dropout = dropout
         self.rank_dropout = rank_dropout
         self.module_dropout = module_dropout
@@ -500,7 +512,7 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
         if self.network_config is not None and hasattr(self.network_config, 'old_lokr_format'):
             self.use_old_lokr_format = self.network_config.old_lokr_format
         # also allow a false from the model itself
-        if base_model is not None and not base_model.use_old_lokr_format:
+        if base_model is not None and not getattr(base_model, "use_old_lokr_format", True):
             self.use_old_lokr_format = False
 
         # always do peft for flux only for now
@@ -509,12 +521,7 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
             if self.network_type.lower() != "lokr" or not self.use_old_lokr_format:
                 self.peft_format = True
 
-        if self.peft_format:
-            # no alpha for peft
-            self.alpha = self.lora_dim
-            alpha = self.alpha
-            self.conv_alpha = self.conv_lora_dim
-            conv_alpha = self.conv_alpha
+        self._set_lora_defaults(alpha, conv_alpha)
 
         self.full_train_in_out = full_train_in_out
 
@@ -530,12 +537,8 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
                 print(f"conv_block_dims: {conv_block_dims}")
                 print(f"conv_block_alphas: {conv_block_alphas}")
         else:
-            print(f"create LoRA network. base dim (rank): {lora_dim}, alpha: {alpha}")
             print(
                 f"neuron dropout: p={self.dropout}, rank dropout: p={self.rank_dropout}, module dropout: p={self.module_dropout}")
-            if self.conv_lora_dim is not None:
-                print(
-                    f"apply LoRA to Conv2d with kernel size (3,3). dim (rank): {self.conv_lora_dim}, alpha: {self.conv_alpha}")
 
         # create module instances
         def create_modules(
@@ -605,9 +608,6 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
                         )
 
                         skip = False
-                        if any([word in clean_name for word in self.ignore_if_contains]):
-                            skip = True
-
                         # The custom LoRA DoRA module currently supports Linear only.
                         # LoKr has its own weight-decomposition path and supports Conv2d.
                         if self.use_dora and self.network_type.lower() == "lora" and is_conv2d:
@@ -661,22 +661,25 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
                                 if not any([word in clean_name for word in self.only_if_contains]) and not any([word in lora_name for word in self.only_if_contains]):
                                     continue
 
-                            dim = None
-                            alpha = None
-
+                            linear = is_linear or is_conv2d_1x1
                             if modules_dim is not None:
-                                # モジュール指定あり
-                                if lora_name in modules_dim:
-                                    dim = modules_dim[lora_name]
-                                    alpha = modules_alpha[lora_name]
+                                dim = modules_dim.get(lora_name, modules_dim.get(clean_name))
+                                alpha = dim
                             else:
-                                # 通常、すべて対象とする
-                                if is_linear or is_conv2d_1x1:
-                                    dim = self.lora_dim
-                                    alpha = self.alpha
-                                elif self.conv_lora_dim is not None:
-                                    dim = self.conv_lora_dim
-                                    alpha = self.conv_alpha
+                                dim = self.lora_dim if linear else self.conv_lora_dim
+                                alpha = self.alpha if linear else self.conv_alpha
+                                dims = block_dims if linear else conv_block_dims
+                                alphas = block_alphas if linear else conv_block_alphas
+                                if is_unet and (dims is not None or alphas is not None):
+                                    index = _block_index(clean_name, root_module)
+                                    if index is not None:
+                                        use_rank = self._linear_alpha_is_rank if linear else self._conv_alpha_is_rank
+                                        dim = dims[index] if dims is not None else dim
+                                        alpha = dim if use_rank else alpha
+                                        if alphas is not None:
+                                            alpha = alphas[index]
+                            if modules_alpha:
+                                alpha = modules_alpha.get(lora_name, modules_alpha.get(clean_name, alpha))
 
                             if dim is None or dim == 0:
                                 # skipした情報を出力
@@ -685,6 +688,8 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
                                     skipped.append(lora_name)
                                 continue
                             
+                            if layer_filter.excludes(clean_name):
+                                continue
                             module_kwargs = {}
                             
                             if self.network_type.lower() == "lokr":
@@ -728,6 +733,8 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
                                 if not any([word in clean_name for word in self.only_if_contains]) and not any([word in lora_name for word in self.only_if_contains]):
                                     continue
 
+                            if layer_filter.excludes(clean_name):
+                                continue
                             lora = FullModule(
                                 lora_name,
                                 child_module,
@@ -769,7 +776,7 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
         print(f"create LoRA for Text Encoder: {len(self.text_encoder_loras)} modules.")
 
         # extend U-Net target modules if conv2d 3x3 is enabled, or load from weights
-        target_modules = target_lin_modules
+        target_modules = list(target_lin_modules)
         if modules_dim is not None or self.conv_lora_dim is not None or conv_block_dims is not None:
             target_modules += target_conv_modules
 
@@ -794,6 +801,8 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
             self.unet_loras = []
             skipped_un = []
         print(f"create LoRA for U-Net: {len(self.unet_loras)} modules.")
+        self._log_lora_scales("Created")
+        layer_filter.report(len(self.unet_loras) + len(self.text_encoder_loras))
 
         skipped = skipped_te + skipped_un
         if varbose and len(skipped) > 0:
