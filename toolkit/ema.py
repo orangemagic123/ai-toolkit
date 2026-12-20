@@ -125,6 +125,19 @@ class ExponentialMovingAverage:
             )
         one_minus_decay = 1.0 - decay
         with torch.no_grad():
+            if not self.use_feedback and self.param_multiplier == 1.0 and hasattr(torch, "_foreach_lerp_"):
+                groups = {}
+                for shadow, param in zip(self.shadow_params, parameters):
+                    if shadow.dtype != torch.float32 or param.dtype != torch.float32 or shadow.device != param.device:
+                        break
+                    shadows, values = groups.setdefault(param.device, ([], []))
+                    shadows.append(shadow)
+                    values.append(param)
+                else:
+                    for shadows, values in groups.values():
+                        torch._foreach_lerp_(shadows, values, one_minus_decay)
+                    return
+
             for s_param, param in zip(self.shadow_params, parameters):
                 s_param_float = s_param.float()
                 if s_param.dtype != torch.float32:

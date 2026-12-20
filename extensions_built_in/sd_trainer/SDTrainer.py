@@ -1270,7 +1270,7 @@ class SDTrainer(BaseSDTrainProcess):
         loss = loss.mean()
         if loss.item() > 1e3:
             pass
-        self.accelerator.backward(loss * self._backward_scale)
+        self._backward(loss * self._backward_scale)
         return pure_loss
 
 
@@ -1444,6 +1444,16 @@ class SDTrainer(BaseSDTrainProcess):
         )
     
 
+    def _backward(self, loss):
+        # Some custom optimizers mutate weights inside backward. They cannot defer
+        # the check until step() like ordinary optimizers (including fused AdamW).
+        optimizer = getattr(self.optimizer, "optimizer", self.optimizer)
+        if self.train_config.optimizer.lower() == "automagic2" or getattr(optimizer, "fused", False):
+            if not torch.isfinite(loss):
+                print_acc("Skipping non-finite loss for an in-backward optimizer")
+                return
+        self.accelerator.backward(loss)
+
     def train_llm_accumulation(self, batch: DataLoaderBatchDTO):
         """Text-generating models (BaseModel.is_llm): no noise, scheduler, VAE or prompt
         encoding. The model computes its own loss from the batch (cached media + captions)
@@ -1456,15 +1466,12 @@ class SDTrainer(BaseSDTrainProcess):
             with self.timer('llm_loss'):
                 loss = self.sd.get_llm_loss(batch)
             self.additional_logs.update(getattr(self.sd, "additional_loss_logs", None) or {})
-            if not torch.isfinite(loss):
-                print_acc("loss is nan")
-                loss = torch.zeros_like(loss).requires_grad_(True)
             with self.timer('backward'):
                 loss = loss * loss_multiplier.mean()
                 # backward stays inside the network context (see the note in the diffusion path).
                 # Like the diffusion path, backward a sample-weighted sum; hook_train_loop divides
                 # by the samples in the accumulation window.
-                self.accelerator.backward(loss * len(batch.file_items))
+                self._backward(loss * len(batch.file_items))
         return loss.detach()
 
     def train_single_accumulation(self, batch: DataLoaderBatchDTO):
@@ -2328,11 +2335,6 @@ class SDTrainer(BaseSDTrainProcess):
 
                         loss = loss + preservation_loss
 
-                # check if nan
-                if not torch.isfinite(loss):
-                    print_acc("loss is nan")
-                    loss = torch.zeros_like(loss).requires_grad_(True)
-
                 with self.timer('backward'):
                     # todo we have multiplier seperated. works for now as res are not in same batch, but need to change
                     loss = loss * loss_multiplier.mean()
@@ -2345,7 +2347,7 @@ class SDTrainer(BaseSDTrainProcess):
                     # if self.is_bfloat:
                     # loss.backward()
                     # else:
-                    self.accelerator.backward(loss * self._backward_scale)
+                    self._backward(loss * self._backward_scale)
                 detached_loss = loss.detach() / len(noisy_latents_list)
                 reported_loss = detached_loss if reported_loss is None else reported_loss + detached_loss
 
@@ -2374,7 +2376,12 @@ class SDTrainer(BaseSDTrainProcess):
                         if self.current_boundary_index in self.sd.trainable_multistage_boundaries:
                             # if this boundary is trainable, we can stop looking
                             break
-            loss = self.train_single_accumulation(batch)
+            checkpointing = getattr(self, "resolution_checkpointing", None)
+            if checkpointing is None:
+                loss = self.train_single_accumulation(batch)
+            else:
+                with checkpointing.for_batch(batch):
+                    loss = self.train_single_accumulation(batch)
             batch_size = len(batch.file_items)
             self._accumulated_samples += batch_size
             reported_samples += batch_size
@@ -2388,28 +2395,61 @@ class SDTrainer(BaseSDTrainProcess):
                 torch.cuda.empty_cache()
 
 
+        # Keep the predicate on device across legacy cross-step accumulation.
+        finite = torch.isfinite(total_loss)
+        if self._accumulation_microsteps:
+            finite = finite & getattr(self, "_window_finite", True)
+        self._window_finite = finite
         self._accumulation_microsteps += 1
         if not self.is_grad_accumulation_step:
             # grads of memory-managed (offloaded) params are async D2H copies into
             # pinned tensors; join them before anything on the CPU reads .grad
             sync_grad_transfers()
             params = [param for group in self.optimizer.param_groups for param in group['params']]
-            # Normalize by the actual window size, including a final partial window.
+            # Stochastic accumulation hooks stash low-precision gradients outside
+            # .grad. Expose them before normalization, unscaling and finite checks.
+            grads = {}
             for param in params:
+                if hasattr(param, "_accum_grad"):
+                    param.grad = param._accum_grad
+                    del param._accum_grad
                 if param.grad is not None:
-                    param.grad.div_(self._accumulated_samples)
-            if self.train_config.optimizer != 'adafactor':
-                self.accelerator.clip_grad_norm_(params, self.train_config.max_grad_norm)
-            # only step if we are not accumulating
-            with self.timer('optimizer_step'):
-                self.optimizer.step()
+                    grads.setdefault(param.grad.device, []).append(param.grad)
+            if self._accumulated_samples > 1:
+                for group in grads.values():
+                    torch._foreach_div_(group, self._accumulated_samples)
 
+            grad_norm = None
+            if self.train_config.optimizer.lower() != 'adafactor':
+                grad_norm = self.accelerator.clip_grad_norm_(params, self.train_config.max_grad_norm)
+            else:
+                # Adafactor performs its own clipping.
+                self.accelerator.unscale_gradients(self.optimizer)
+            if grad_norm is not None:
+                finite = finite & torch.isfinite(grad_norm).to(finite.device)
+            else:
+                for group in grads.values():
+                    norms = torch.stack(torch._foreach_norm(group, float("inf")))
+                    finite = finite & torch.isfinite(norms).all().to(finite.device)
+            if getattr(self.accelerator, "num_processes", 1) > 1:
+                finite = self.accelerator.reduce((~finite).int(), reduction="sum") == 0
+
+            with self.timer('optimizer_step'):
+                update_succeeded = False
+                if finite:
+                    self.optimizer.step()
+                    update_succeeded = not self.accelerator.optimizer_step_was_skipped
+                else:
+                    print_acc("Skipping optimizer update due to non-finite loss or gradients")
+                    # unscale_ has already run. Reset the scaler for the next window.
+                    scaler = getattr(self.accelerator, "scaler", None)
+                    if scaler is not None:
+                        scaler.update()
                 self.optimizer.zero_grad(set_to_none=True)
                 self._accumulated_samples = 0
                 self._accumulation_microsteps = 0
-                if self.adapter and isinstance(self.adapter, CustomAdapter):
+                if update_succeeded and self.adapter and isinstance(self.adapter, CustomAdapter):
                     self.adapter.post_weight_update()
-            update_succeeded = not self.accelerator.optimizer_step_was_skipped
             if self.ema is not None and update_succeeded:
                 with self.timer('ema_update'):
                     self.ema.update()

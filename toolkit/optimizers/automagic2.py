@@ -112,6 +112,8 @@ class Automagic2(torch.optim.Optimizer):
             raise RuntimeError("Automagic2 does not support sparse gradients.")
         if grad.dtype != torch.float32:
             grad = grad.to(torch.float32)
+        # Updates run during backward, before the trainer can check the norm.
+        grad.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
 
         beta2 = group["beta2"]
         eps = group["eps"]

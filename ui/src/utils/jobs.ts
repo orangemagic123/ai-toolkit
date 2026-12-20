@@ -111,7 +111,11 @@ export const getAvaliableJobActions = (job: Job) => {
   const canStop = job.status === 'running' && !isStopping;
   let canStart = ['stopped', 'error'].includes(job.status) && !isStopping;
   // can resume if more steps were added
-  if (job.status === 'completed' && (jobConfig.config.process[0].train?.steps || 0) > job.step && !isStopping) {
+  const train = jobConfig.config.process[0].train;
+  const canExtend = train?.train_duration_unit === 'epochs'
+    ? job.total_steps == null || job.total_steps > job.step
+    : (train?.steps || 0) > job.step;
+  if (job.status === 'completed' && canExtend && !isStopping) {
     canStart = true;
   }
   return { canDelete, canEdit, canStop, canStart, canRemoveFromQueue };
@@ -127,5 +131,6 @@ export const getTotalSteps = (job: Job) => {
     return job.total_steps;
   }
   const jobConfig = getJobConfig(job);
-  return jobConfig.config.process[0].train?.steps || 0;
+  const train = jobConfig.config.process[0].train;
+  return train?.train_duration_unit === 'epochs' ? 0 : train?.steps || 0;
 };

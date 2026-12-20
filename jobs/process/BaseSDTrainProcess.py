@@ -6,6 +6,8 @@ import copy
 import glob
 import inspect
 import json
+import math
+import tempfile
 import random
 import shutil
 from collections import OrderedDict
@@ -40,6 +42,7 @@ from toolkit.custom_adapter import CustomAdapter
 from toolkit.data_loader import get_dataloader_from_datasets, trigger_dataloader_setup_epoch
 from toolkit.data_transfer_object.data_loader import FileItemDTO, DataLoaderBatchDTO
 from toolkit.ema import ExponentialMovingAverage
+from toolkit.util.gradient_checkpointing import ResolutionCheckpointing
 from toolkit.embedding import Embedding
 from toolkit.image_utils import show_tensors, show_latents, reduce_contrast
 from toolkit.ip_adapter import IPAdapter
@@ -293,6 +296,9 @@ class BaseSDTrainProcess(BaseTrainProcess):
         self.additional_logs = {}
         # cached latents, prompt embeds, and fixed noise for validation
         self._validation_cache = None
+        self.resolution_checkpointing = None
+        self.best_val_loss = float("inf")
+        self.best_val_step = None
 
     def post_process_generate_image_config_list(self, generate_image_config_list: List[GenerateImageConfig]):
         # override in subclass
@@ -441,15 +447,20 @@ class BaseSDTrainProcess(BaseTrainProcess):
         return info
 
     def clean_up_saves(self):
-        if not self.accelerator.is_main_process:
+        if not self.accelerator.is_main_process or self.save_config.max_step_saves_to_keep == 0:
             return
+
+        def step_items(pattern):
+            return [path for path in glob.glob(os.path.join(self.save_root, pattern))
+                    if not os.path.splitext(path)[0].endswith('_best')]
+
         # remove old saves
         # get latest saved step
         latest_item = None
         if os.path.exists(self.save_root):
             # pattern is {job_name}_{zero_filled_step} for both files and directories
             pattern = f"{self.job.name}_*"
-            items = glob.glob(os.path.join(self.save_root, pattern))
+            items = step_items(pattern)
             # Separate files and directories
             safetensors_files = [f for f in items if f.endswith('.safetensors')]
             pt_files = [f for f in items if f.endswith('.pt')]
@@ -458,13 +469,13 @@ class BaseSDTrainProcess(BaseTrainProcess):
             # do embedding files
             if self.embed_config is not None:
                 embed_pattern = f"{self.embed_config.trigger}_*"
-                embed_items = glob.glob(os.path.join(self.save_root, embed_pattern))
+                embed_items = step_items(embed_pattern)
                 # will end in safetensors or pt
                 embed_files = [f for f in embed_items if f.endswith('.safetensors') or f.endswith('.pt')]
 
             # check for critic files
             critic_pattern = f"CRITIC_{self.job.name}_*"
-            critic_items = glob.glob(os.path.join(self.save_root, critic_pattern))
+            critic_items = step_items(critic_pattern)
 
             # Sort the lists by creation time if they are not empty
             if safetensors_files:
@@ -553,6 +564,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 "accumulation_step": self._accumulation_microsteps,
                 "epoch_batches_seen": self._epoch_batches_seen,
             }
+            if self._accumulation_microsteps:
+                progress["window_finite"] = bool(getattr(self, "_window_finite", True))
+            if getattr(getattr(self, "train_config", None), "train_duration_unit", None) == "epochs":
+                progress["total_steps"] = self.train_config.steps
+                if self._epoch_batches_seen:
+                    progress["epoch_order"] = self.data_loader.sampler.order
             for checkpoint in checkpoint_paths:
                 save_training_state(
                     checkpoint, self.optimizer, self.ema, self.lr_scheduler,
@@ -563,12 +580,13 @@ class BaseSDTrainProcess(BaseTrainProcess):
             self.post_save_hook(checkpoint)
         flush()
 
-    def _save_model(self, step=None):
+    def _save_model(self, step=None, *, best_dir=None, best_meta=None):
+        output_dir = best_dir or self.save_root
         checkpoint_paths = []
-        if not os.path.exists(self.save_root):
-            os.makedirs(self.save_root, exist_ok=True)
+        if not os.path.exists(output_dir):
+            os.makedirs(output_dir, exist_ok=True)
 
-        step_num = ''
+        step_num = '_best' if best_dir else ''
         if step is not None:
             self.last_save_step = step
             # zeropad 9 digits
@@ -576,7 +594,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
         self.update_training_metadata()
         filename = f'{self.job.name}{step_num}.safetensors'
-        file_path = os.path.join(self.save_root, filename)
+        file_path = os.path.join(output_dir, filename)
 
         save_meta = copy.deepcopy(self.meta)
         # get extra meta
@@ -586,9 +604,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 for key, value in additional_save_meta.items():
                     save_meta[key] = value
 
+        if best_meta:
+            save_meta.update(best_meta)
         # prepare meta
         save_meta = get_meta_for_safetensors(save_meta, self.job.name)
-        if not self.is_fine_tuning and not self.train_config.merge_network_on_save:
+        # A best export must never merge/reset the live training network.
+        if not self.is_fine_tuning and (best_dir or not self.train_config.merge_network_on_save):
             if self.network is not None:
                 lora_name = self.job.name
                 if self.named_lora:
@@ -596,7 +617,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     lora_name += '_LoRA'
 
                 filename = f'{lora_name}{step_num}.safetensors'
-                file_path = os.path.join(self.save_root, filename)
+                file_path = os.path.join(output_dir, filename)
                 prev_multiplier = self.network.multiplier
                 self.network.multiplier = 1.0
 
@@ -615,7 +636,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
             # even if added to lora, still save the trigger version
             if self.embedding is not None:
                 emb_filename = f'{self.embed_config.trigger}{step_num}.safetensors'
-                emb_file_path = os.path.join(self.save_root, emb_filename)
+                emb_file_path = os.path.join(output_dir, emb_filename)
                 # for combo, above will get it
                 # set current step
                 self.embedding.step = self.step_num
@@ -628,7 +649,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
             
             if self.decorator is not None:
                 dec_filename = f'{self.job.name}{step_num}.safetensors'
-                dec_file_path = os.path.join(self.save_root, dec_filename)
+                dec_file_path = os.path.join(output_dir, dec_filename)
                 decorator_state_dict = self.decorator.state_dict()
                 for key, value in decorator_state_dict.items():
                     if isinstance(value, torch.Tensor):
@@ -656,7 +677,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                         adapter_name += '_adapter'
 
                 filename = f'{adapter_name}{step_num}.safetensors'
-                file_path = os.path.join(self.save_root, filename)
+                file_path = os.path.join(output_dir, filename)
                 # save adapter
                 state_dict = self.adapter.state_dict()
                 if self.adapter_config.type == 't2i':
@@ -735,7 +756,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 # save refiner
                 refiner_name = self.job.name + '_refiner'
                 filename = f'{refiner_name}{step_num}.safetensors'
-                file_path = os.path.join(self.save_root, filename)
+                file_path = os.path.join(output_dir, filename)
                 self.sd.save_refiner(
                     file_path,
                     save_meta,
@@ -749,6 +770,9 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     get_torch_dtype(self.save_config.dtype)
                 )
                 checkpoint_paths.append(file_path)
+
+        if best_dir:
+            return list(dict.fromkeys(checkpoint_paths))
 
         # save learnable params as json if we have thim
         if self.snr_gos:
@@ -883,6 +907,39 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     and step % self.sample_config.sample_every == 0)
         return step % 2 == 0 and self.data_loader_reg is not None and not saving and not sampling
 
+    def resolve_epoch_steps(self):
+        train = self.train_config
+        if train.train_duration_unit != "epochs":
+            return
+        if self.data_loader is None or not len(self.data_loader):
+            raise ValueError("Epoch mode requires a non-empty, non-regularization training dataset")
+        # One shuffled loader spans every folder and resolution. Its length already
+        # includes repeats, bucket rounding, pooling and dataset batch overrides.
+        n = len({ds.resolution for ds in self.datasets})
+        batches = len(self.data_loader)
+        target = (train.epochs * batches + n - 1) // n
+        main_steps = (target + train.gradient_accumulation - 1) // train.gradient_accumulation
+        self._last_step_batches = target - (main_steps - 1) * train.gradient_accumulation
+        steps = main_steps
+        if self.data_loader_reg is not None:
+            # Regularization occupies entire iterations, except on save/sample steps.
+            steps = 0
+            while main_steps:
+                if not self.is_regularization_step(steps):
+                    main_steps -= 1
+                steps += 1
+        train.steps = steps
+        self.raw_process_config["train"]["steps"] = steps
+        if hasattr(self, "update_db_key"):
+            self.update_db_key("total_steps", steps)
+        print_acc(
+            f"Epochs: {train.epochs}, resolutions: {n}, training loaders: 1, "
+            f"regularization loaders: {int(self.data_loader_reg is not None)}, "
+            f"epochs per resolution: {train.epochs / n:g}, batches per combined epoch: {batches}, "
+            f"gradient_accumulation: {train.gradient_accumulation}, "
+            f"gradient_accumulation_steps: {train.gradient_accumulation_steps}, total_steps: {steps}"
+        )
+
     def get_scheduler_training_steps(self):
         steps = self.train_config.steps
         accumulation = self.train_config.gradient_accumulation_steps
@@ -924,6 +981,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
         """Return True if the LR scheduler was restored; otherwise the caller fast-forwards it."""
         if resume_state is None or resume_state["scheduler"] is None:
             return False
+        # A saved native cosine scheduler carries its old T_max/T_0. When
+        # extending an epoch job, fast-forward the newly resolved schedule.
+        previous_steps = resume_state.get("progress", {}).get("total_steps")
+        if previous_steps is not None and previous_steps != self.train_config.steps:
+            print_acc("Training duration changed, resuming with the new LR schedule")
+            return False
         try:
             self.lr_scheduler.load_state_dict(resume_state["scheduler"])
         except Exception as e:
@@ -960,7 +1023,11 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
             # Filter out non-existent paths and sort by creation time
             if paths:
-                paths = [p for p in paths if os.path.exists(p)]
+                # Best exports are inference weights, never automatic resume points.
+                paths = [p for p in paths if os.path.exists(p) and (
+                    os.path.splitext(os.path.basename(p))[0] == name
+                    or not os.path.splitext(p)[0].endswith('_best')
+                )]
                 # remove false positives
                 if '_LoRA' not in name:
                     paths = [p for p in paths if '_LoRA' not in p]
@@ -1706,6 +1773,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
             return
         if not self.accelerator.is_main_process:
             return
+        if val_config.save_best_validation:
+            self.restore_best_validation()
         validation_items = []
         for item in val_config.validation_items:
             if not item.image_path:
@@ -1794,17 +1863,85 @@ class BaseSDTrainProcess(BaseTrainProcess):
             return
         if not self.accelerator.is_main_process:
             return
+        network = self.network if self.network is not None else BlankNetwork()
+        was_training = self.sd.unet.training
+        start_multiplier = network.multiplier
+        use_ema = val_config.save_best_validation and self.ema is not None
+        try:
+            # Compare exactly the weights that would be exported.
+            if use_ema:
+                self.ema.eval()
+            self.sd.unet.eval()
+            network.multiplier = 1.0
+            loss = self._validation_loss(network, val_config)
+            self.additional_logs['val/loss'] = loss
+            if val_config.save_best_validation:
+                if math.isfinite(loss) and loss < self.best_val_loss:
+                    self.save_best_validation(loss)
+                if math.isfinite(self.best_val_loss):
+                    self.additional_logs['val/best_loss'] = self.best_val_loss
+        finally:
+            if use_ema:
+                self.ema.train()
+            network.multiplier = start_multiplier
+            self.sd.unet.train(was_training)
+
+    def restore_best_validation(self):
+        name = self.job.name + ('_LoRA' if self.named_lora else '')
+        path = os.path.join(self.save_root, f"{name}_best.safetensors")
+        info_path = os.path.join(self.save_root, f".{self.job.name}.best.json")
+        try:
+            meta = load_metadata_from_safetensors(path) if os.path.isfile(path) else {}
+            if 'best_val_loss' not in meta:
+                if not os.path.isfile(info_path):
+                    return
+                with open(info_path, encoding="utf-8") as f:
+                    meta = json.load(f)
+                if not os.path.exists(os.path.join(self.save_root, meta["checkpoint"])):
+                    return
+            loss, step = float(meta["best_val_loss"]), int(meta["best_val_step"])
+            if math.isfinite(loss):
+                self.best_val_loss, self.best_val_step = loss, step
+                print_acc(f"Restored best validation loss {loss:g} at step {step}")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print_acc(f"WARNING: Could not restore best validation metadata: {exc}")
+
+    def save_best_validation(self, loss):
+        meta = {"best_val_loss": loss, "best_val_step": self.step_num}
+        os.makedirs(self.save_root, exist_ok=True)
+        # Stage on the same filesystem for atomic replacement of individual files.
+        with tempfile.TemporaryDirectory(dir=self.save_root, prefix=".best-") as staging:
+            paths = self._save_model(best_dir=staging, best_meta=meta)
+            if not paths:
+                raise RuntimeError("Best validation export produced no checkpoints")
+            for path in paths:
+                dest = os.path.join(self.save_root, os.path.basename(path))
+                if os.path.isdir(dest):
+                    # Windows cannot replace a non-empty Diffusers directory.
+                    previous = path + ".previous"
+                    os.replace(dest, previous)
+                    try:
+                        os.replace(path, dest)
+                    except BaseException:
+                        os.replace(previous, dest)
+                        raise
+                else:
+                    os.replace(path, dest)
+            filename = os.path.basename(paths[0])
+            info_path = os.path.join(staging, "best.json")
+            with open(info_path, "w", encoding="utf-8") as f:
+                json.dump(dict(meta, checkpoint=filename), f)
+            os.replace(info_path, os.path.join(self.save_root, f".{self.job.name}.best.json"))
+        self.best_val_loss, self.best_val_step = loss, self.step_num
+        print_acc(f"New best validation loss {loss:g} at step {self.step_num} saved to "
+                  f"{os.path.join(self.save_root, filename)}")
+
+    def _validation_loss(self, network, val_config):
         device = self.device_torch
         dtype = get_torch_dtype(self.train_config.dtype)
         sigmas = val_config.validation_sigmas
         cache = self._validation_cache
 
-        was_unet_training = self.sd.unet.training
-        self.sd.unet.eval()
-        # the network is only active inside its context, without this the base model is validated
-        network = self.network if self.network is not None else BlankNetwork()
-        start_multiplier = network.multiplier
-        network.multiplier = 1.0
         with torch.no_grad(), network:
             if self.sd.is_flow_matching:
                 timestep_values = [sigma * 1000.0 for sigma in sigmas]
@@ -1846,11 +1983,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
                 losses.append(torch.nn.functional.mse_loss(noise_pred.float(), target.float()))
 
-            val_loss = torch.stack(losses).mean()
-            self.additional_logs['val/loss'] = val_loss.item()
-        network.multiplier = start_multiplier
-        if was_unet_training:
-            self.sd.unet.train()
+            return torch.stack(losses).mean().item()
 
     def run(self):
         # torch.autograd.set_detect_anomaly(True)
@@ -1999,6 +2132,18 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 self.sd.refiner_unet.enable_xformers_memory_efficient_attention()
             if self.train_config.gradient_checkpointing:
                 self.sd.refiner_unet.enable_gradient_checkpointing()
+
+        if self.train_config.gradient_checkpointing and (
+            self.train_config.gradient_checkpointing_by_resolution
+            or self.train_config.gradient_checkpointing_percent != 100
+        ):
+            self.resolution_checkpointing = ResolutionCheckpointing(
+                self.train_config, [ds.resolution for ds in self.dataset_configs],
+                getattr(self.sd, "vae_scale_factor", 8),
+            )
+            self.resolution_checkpointing.install(unet, print_acc)
+            if self.sd.refiner_unet is not None:
+                self.resolution_checkpointing.install(self.sd.refiner_unet, print_acc)
 
         if isinstance(text_encoder, list):
             for te in text_encoder:
@@ -2348,6 +2493,18 @@ class BaseSDTrainProcess(BaseTrainProcess):
             # Update the learning rates if they changed
             # optimizer.param_groups = previous_params
 
+        # PyTorch restores execution flags from the old parameter groups. Keep
+        # the current device's AdamW choice even when resuming across devices.
+        if optimizer_type in ("adamw", "adamw_fused"):
+            for group in optimizer.param_groups:
+                group["fused"] = optimizer.defaults.get("fused")
+                if group["fused"]:
+                    group["foreach"] = None
+                    for param in group["params"]:
+                        state = optimizer.state.get(param, {})
+                        if torch.is_tensor(state.get("step")):
+                            state["step"] = state["step"].to(param.device)
+
         # set up the ema now that the optimizer (and its params) are ready
         self.setup_ema()
         if resume_state is not None and self.ema is not None and resume_state["ema"] is not None:
@@ -2380,14 +2537,19 @@ class BaseSDTrainProcess(BaseTrainProcess):
             self.data_loader = get_dataloader_from_datasets(
                 self.datasets, self.train_config.batch_size, self.sd,
                 pool_datasets=self.train_config.pool_datasets,
+                separate_resolutions=self.resolution_checkpointing is not None,
                 # reg images are not balanced
                 style_character_balance=self.train_config.style_character_balance,
+                total_epochs=self.train_config.epochs if self.train_config.train_duration_unit == "epochs" else None,
             )
         if self.datasets_reg is not None:
             self.data_loader_reg = get_dataloader_from_datasets(
                 self.datasets_reg, self.train_config.batch_size, self.sd,
                 pool_datasets=self.train_config.pool_datasets,
+                separate_resolutions=self.resolution_checkpointing is not None,
             )
+
+        self.resolve_epoch_steps()
 
         # a fresh text-embedding cache leaves the text encoder on the gpu (the
         # datasets don't restore placement: that would bounce it per dataset).
@@ -2400,7 +2562,11 @@ class BaseSDTrainProcess(BaseTrainProcess):
             self.sd.text_encoder_to('cpu')
 
 
-        lr_scheduler_params = self.train_config.lr_scheduler_params
+        lr_scheduler_params = dict(self.train_config.lr_scheduler_params or {})
+        if self.train_config.train_duration_unit == "epochs":
+            # Explicit totals copied from a steps job must not override the resolved length.
+            lr_scheduler_params.pop("num_training_steps", None)
+            lr_scheduler_params.pop("total_iters", None)
 
         # make sure it had bare minimum
         if 'max_iterations' not in lr_scheduler_params and 'total_iters' not in lr_scheduler_params:
@@ -2657,6 +2823,10 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
         if self.data_loader is not None:
             dataloader = self.data_loader
+            if resume_state is not None and self.train_config.train_duration_unit == "epochs":
+                progress = resume_state["progress"]
+                offset = progress["epoch_batches_seen"] * (dataloader.batch_size or 1)
+                dataloader.sampler.resume(progress.get("epoch_order"), offset)
             dataloader_iterator = iter(dataloader)
         else:
             dataloader = None
@@ -2676,6 +2846,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
             # Legacy metadata counts microsteps; the scheduler counts optimizer updates.
             scheduler_step = (self.epoch_num if self.train_config.gradient_accumulation_steps == -1
                               else self.step_num // self.train_config.gradient_accumulation_steps)
+            if resume_state is not None and resume_state.get("scheduler"):
+                scheduler_step = resume_state["scheduler"].get("last_epoch", scheduler_step)
             if scheduler_step > 0:
                 self.lr_scheduler.step(scheduler_step)
         if resume_state is not None:
@@ -2684,6 +2856,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
             self._accumulation_microsteps = resume_state["progress"]["accumulation_step"]
             self.grad_accumulation_step = self._accumulation_microsteps + 1
             self._epoch_batches_seen = resume_state["progress"]["epoch_batches_seen"]
+            self._window_finite = resume_state["progress"].get("window_finite", True)
             if resume_state["scaler"] is not None and self.accelerator.scaler is not None:
                 self.accelerator.scaler.load_state_dict(resume_state["scaler"])
             del resume_state
@@ -2740,7 +2913,10 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
                 batch_list = []
 
-                for b in range(self.train_config.gradient_accumulation):
+                batch_count = self.train_config.gradient_accumulation
+                if step == self.train_config.steps - 1:
+                    batch_count = getattr(self, "_last_step_batches", batch_count)
+                for b in range(batch_count):
                     # keep track to alternate on an accumulation step for reg   
                     batch_step = step
                     # don't do a reg step on sample or save steps as we dont want to normalize on those

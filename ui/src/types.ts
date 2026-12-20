@@ -174,6 +174,7 @@ export interface ValidationItem {
 }
 
 export interface ValidationConfig {
+  save_best_validation?: boolean;
   validation_items: ValidationItem[];
   resolution: number;
   validate_every_n_steps: number;
@@ -186,10 +187,15 @@ export interface TrainConfig {
   batch_size: number;
   bypass_guidance_embedding?: boolean;
   steps: number;
+  train_duration_unit?: 'steps' | 'epochs';
+  epochs?: number | null;
   gradient_accumulation: number;
   train_unet: boolean;
   train_text_encoder: boolean;
   gradient_checkpointing: boolean;
+  gradient_checkpointing_percent?: number;
+  gradient_checkpointing_by_resolution?: Record<string, number>;
+  attention_backend?: string;
   noise_scheduler: string;
   timestep_type: string;
   content_or_style: string;
@@ -198,6 +204,7 @@ export interface TrainConfig {
   lr_scheduler: string;
   lr_scheduler_params: {
     num_warmup_steps?: number;
+    min_lr_ratio?: number;
   };
   ema_config?: EMAConfig;
   dtype: string;
@@ -205,6 +212,8 @@ export interface TrainConfig {
   cache_text_embeddings: boolean;
   optimizer_params: {
     weight_decay: number;
+    betas?: number[];
+    fused?: boolean;
   };
   skip_first_sample: boolean;
   force_first_sample: boolean;
