@@ -90,13 +90,15 @@ export interface NetworkConfig {
   use_dora?: boolean;
   nora?: 'off' | 'init' | 'continuous';
   linear: number;
-  linear_alpha: number;
+  alpha?: number;
+  linear_alpha?: number;
   conv: number;
   conv_alpha: number;
   lokr_full_rank: boolean;
   lokr_factor: number;
-  network_kwargs: {
-    ignore_if_contains: string[];
+  network_kwargs?: {
+    ignore_if_contains?: string[];
+    exclude_layer_groups?: string[];
   };
   transformer_only?: boolean;
 }

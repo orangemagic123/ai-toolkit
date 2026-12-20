@@ -212,14 +212,12 @@ class LokrModule(ToolkitModuleMixin, nn.Module):
         self.rank_dropout = rank_dropout
         self.module_dropout = module_dropout
 
-        if isinstance(alpha, torch.Tensor):
-            alpha = float(alpha.detach().float().item())
-        alpha = lora_dim if alpha is None or alpha == 0 else alpha
         if self.use_w2 and self.use_w1:
-            # use scale = 1
-            alpha = lora_dim
-        self._set_runtime_scale(float(alpha) / self.lora_dim)
-        self.register_buffer('alpha', torch.tensor(alpha))  # treat as constant
+            # Full LoKr has no rank axis. Its legacy alpha is only a marker.
+            self._set_runtime_scale(1.0)
+            self.register_buffer("alpha", torch.tensor(lora_dim))
+        else:
+            self._init_lora_alpha(alpha)
 
         if self.weight_decompose:
             org_weight = self.get_orig_weight(torch.device('cpu')).float()
