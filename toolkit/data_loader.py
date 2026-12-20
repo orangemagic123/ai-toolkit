@@ -724,12 +724,67 @@ def dto_collation(batch: List['FileItemDTO']):
     )
 
 
+class ResolutionSplitSampler:
+    """Keep the fractional last pass proportional even with a shuffled loader."""
+
+    def __init__(self, datasets, sampler, prefix):
+        self.sampler = sampler
+        self.prefix = prefix
+        self.order = None
+        self._resume_offset = 0
+        self.resolutions = []
+        if not prefix:
+            return
+        for ds in datasets:
+            items = ds.file_list
+            if ds.dataset_config.buckets:
+                items = (ds.file_list[batch[0]] for batch in ds.batch_indices)
+            self.resolutions.extend(item.dataset_config.resolution for item in items)
+
+    def __len__(self):
+        return len(self.sampler)
+
+    def resume(self, order, offset):
+        if order is not None and len(order) == len(self) and 0 < offset < len(self):
+            self.order = order
+            self._resume_offset = offset
+
+    def __iter__(self):
+        # Use the trainer's consumed count, not the worker prefetch position.
+        if self._resume_offset:
+            offset = self._resume_offset
+            self._resume_offset = 0
+            yield from self.order[offset:]
+        else:
+            self.order = self._shuffle() if self.prefix else list(self.sampler)
+            yield from self.order
+
+    def _shuffle(self):
+        groups = {}
+        for index in self.sampler:
+            groups.setdefault(self.resolutions[index], []).append(index)
+        # Round cumulative quotas so the prefix always contains exactly the
+        # requested number of batches. Weighted draws keep their multiplicity.
+        first, rest = [], []
+        seen = 0
+        for group in groups.values():
+            seen += len(group)
+            count = (seen * self.prefix + len(self) // 2) // len(self) - len(first)
+            first.extend(group[:count])
+            rest.extend(group[count:])
+        random.shuffle(first)
+        random.shuffle(rest)
+        return first + rest
+
+
 def get_dataloader_from_datasets(
         dataset_options,
         batch_size=1,
         sd: 'StableDiffusion' = None,
         pool_datasets: bool = False,
         style_character_balance=None,
+        total_epochs=None,
+        separate_resolutions=False,
 ) -> DataLoader:
     if dataset_options is None or len(dataset_options) == 0:
         return None
@@ -767,12 +822,18 @@ def get_dataloader_from_datasets(
             )
         if len({c.buckets for c in dataset_config_list}) > 1:
             raise ValueError("pool_datasets requires buckets to be enabled or disabled on every dataset")
-        datasets.append(AiToolkitDataset(
-            dataset_config_list[0],
-            batch_size=batch_sizes.pop(),
-            sd=sd,
-            source_configs=dataset_config_list,
-        ))
+        # Small images can land in the same physical bucket even if their
+        # requested resolutions differ. Keep one nominal resolution per batch
+        # when counting epochs or choosing a checkpointing percentage.
+        pools = {}
+        for config in dataset_config_list:
+            key = config.resolution if total_epochs is not None or separate_resolutions else None
+            pools.setdefault(key, []).append(config)
+        pooled_batch_size = batch_sizes.pop()
+        for pool in pools.values():
+            datasets.append(AiToolkitDataset(
+                pool[0], batch_size=pooled_batch_size, sd=sd, source_configs=pool,
+            ))
     else:
         for config in dataset_config_list:
             # dataset level batch_size overrides the train config batch_size when set
@@ -785,6 +846,17 @@ def get_dataloader_from_datasets(
     sampler = build_balanced_sampler(
         datasets, len(concatenated_dataset), style_character_balance, log=print_acc,
     )
+
+    if total_epochs is not None:
+        n = len({config.resolution for config in dataset_config_list})
+        remainder = total_epochs % n
+        unit = 1 if has_buckets else batch_size
+        batches = (len(concatenated_dataset) + unit - 1) // unit
+        prefix = ((batches * remainder + n - 1) // n) * unit
+        sampler = ResolutionSplitSampler(
+            datasets, sampler or torch.utils.data.RandomSampler(concatenated_dataset),
+            prefix if prefix < len(concatenated_dataset) else 0,
+        )
 
     # todo build scheduler that can get buckets from all datasets that match
     # todo and evenly distribute reg images

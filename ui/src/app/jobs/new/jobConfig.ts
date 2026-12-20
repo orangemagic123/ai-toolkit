@@ -91,10 +91,15 @@ export const defaultJobConfig: JobConfig = {
           batch_size: 1,
           bypass_guidance_embedding: true,
           steps: 3000,
+          train_duration_unit: 'steps',
+          epochs: null,
           gradient_accumulation: 1,
           train_unet: true,
           train_text_encoder: false,
           gradient_checkpointing: true,
+          gradient_checkpointing_percent: 100,
+          gradient_checkpointing_by_resolution: {},
+          attention_backend: 'native',
           noise_scheduler: 'flowmatch',
           optimizer: 'adamw8bit',
           lr_scheduler: 'constant',
@@ -204,6 +209,7 @@ export const migrateJobConfig = (jobConfig: JobConfig): JobConfig => {
   }
 
   for (const dataset of processConfig.datasets ?? []) {
+    if (!Array.isArray(dataset.resolution)) dataset.resolution = [dataset.resolution ?? 512];
     dataset.caption_format ??= 'text';
     dataset.caption_ext ??= dataset.caption_format === 'moss_json' ? 'json' : 'txt';
     const lengthWeights = dataset.caption_length_weights;
@@ -223,6 +229,8 @@ export const migrateJobConfig = (jobConfig: JobConfig): JobConfig => {
   }
 
   const trainConfig = jobConfig.config.process[0].train;
+  trainConfig.steps ??= 1000;
+  trainConfig.optimizer_params ??= { weight_decay: 0 };
   if (!trainConfig.lr_scheduler) {
     trainConfig.lr_scheduler = 'constant';
   }

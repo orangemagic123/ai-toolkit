@@ -1,5 +1,5 @@
 'use client';
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { ModelArch, quantizationOptions, defaultQtype, jobTypeOptions, SampleTags } from './options';
 import { useModelArchs } from '@/extensions/modelArchs';
 import { defaultCompileOptions, defaultDatasetConfig } from './jobConfig';
@@ -30,6 +30,14 @@ import CaptionSettings from './CaptionSettings';
 import { captionSettingsErrors } from './captionConfig';
 
 const WARMUP_LR_SCHEDULERS = new Set(['constant_with_warmup', 'cosine_with_warmup']);
+
+const COSINE_LR_SCHEDULERS = new Set(['cosine', 'cosine_with_warmup', 'cosine_with_restarts']);
+const BETA_OPTIMIZERS = new Set([
+  'adam', 'adamw', 'adamw_fused', 'adamw8bit', 'adam8bit', 'lion', 'lion8bit',
+  'prodigyopt', 'prodigy8bit', 'ademamix8bit',
+]);
+
+const parseLayers = (text: string) => text.split(',').map(layer => layer.trim()).filter(Boolean);
 
 type Props = {
   jobConfig: JobConfig;
@@ -214,7 +222,20 @@ export default function SimpleJob({
   const useDora = jobConfig.config.process[0].network?.use_dora ?? isLegacyDora;
   const noraMode = jobConfig.config.process[0].network?.nora ?? 'off';
 
-  const validationConfig = jobConfig.config.process[0].train.validation_config;
+  const { train, datasets, network } = jobConfig.config.process[0];
+  const validationConfig = train.validation_config;
+  const epochMode = train.train_duration_unit === 'epochs';
+  const resolutions = Array.from(new Set(datasets.flatMap(ds => ds.resolution))).sort((a, b) => a - b);
+  const trainResolutionCount = new Set(datasets.filter(ds => !ds.is_reg).flatMap(ds => ds.resolution)).size;
+  const optimizer = (train.optimizer ?? 'adamw').toLowerCase();
+  const betas = train.optimizer_params?.betas;
+  const excludedLayers = network?.network_kwargs?.ignore_if_contains ?? [];
+  // Retain a trailing comma or space while typing, but only store actual layer names.
+  const [layerDraft, setLayerDraft] = useState('');
+  const [emptyBetaIdx, setEmptyBetaIdx] = useState<number | null>(null);
+  const layerText = parseLayers(layerDraft).join(',') === excludedLayers.join(',')
+    ? layerDraft
+    : excludedLayers.join(', ');
 
   let numDatasetCols = 4;
   let numSampleTopCols = 4;
@@ -660,13 +681,22 @@ export default function SimpleJob({
                   label="Linear Rank"
                   value={jobConfig.config.process[0].network?.linear ?? null}
                   onChange={value => {
-                    console.log('onChange', value);
                     setJobConfig(value, 'config.process[0].network.linear');
-                    setJobConfig(value, 'config.process[0].network.linear_alpha');
+                    if (network?.linear_alpha === network?.linear) {
+                      setJobConfig(value, 'config.process[0].network.linear_alpha');
+                    }
                   }}
                   placeholder="eg. 16"
                   min={0}
                   max={1024}
+                  required
+                />
+                <NumberInput
+                  label="Linear Alpha"
+                  value={network?.linear_alpha ?? null}
+                  onChange={value => setJobConfig(value, 'config.process[0].network.linear_alpha')}
+                  placeholder="Default alpha"
+                  min={0}
                   required
                 />
                 {!useDora && !disableSections.includes('network.conv') ? (
@@ -685,6 +715,16 @@ export default function SimpleJob({
                 ) : null}
               </>
             )}
+            <TextInput
+              label="Target Excluded Layers"
+              value={layerText}
+              onChange={value => {
+                setLayerDraft(value);
+                setJobConfig(parseLayers(value), 'config.process[0].network.network_kwargs.ignore_if_contains');
+              }}
+              placeholder="adaln, embedder, final_layer"
+            />
+            <p className="text-xs text-gray-400">Skip layers containing any of these comma-separated substrings.</p>
             <Checkbox
               label="Transformer Only"
               checked={jobConfig.config.process[0].network?.transformer_only ?? true}
@@ -747,10 +787,11 @@ export default function SimpleJob({
               label="Max Step Saves to Keep"
               value={jobConfig.config.process[0].save.max_step_saves_to_keep}
               onChange={value => setJobConfig(value, 'config.process[0].save.max_step_saves_to_keep')}
-              placeholder="eg. 4"
-              min={1}
+              placeholder="0 = keep all"
+              min={0}
               required
             />
+            <p className="text-xs text-gray-400">0 = keep all step checkpoints.</p>
           </Card>
         </div>
         <div>
@@ -774,25 +815,96 @@ export default function SimpleJob({
                   min={1}
                   required
                 />
-                <NumberInput
-                  label="Steps"
+                <SelectInput
+                  label="Training Duration"
                   className="pt-2"
-                  value={jobConfig.config.process[0].train.steps}
-                  onChange={value => setJobConfig(value, 'config.process[0].train.steps')}
-                  placeholder="eg. 2000"
+                  value={train.train_duration_unit ?? 'steps'}
+                  onChange={value => {
+                    setJobConfig(value, 'config.process[0].train.train_duration_unit');
+                    if (value === 'epochs' && !train.epochs) setJobConfig(100, 'config.process[0].train.epochs');
+                  }}
+                  options={[
+                    { value: 'steps', label: 'Steps' },
+                    { value: 'epochs', label: 'Epochs' },
+                  ]}
+                />
+                <NumberInput
+                  key={epochMode ? 'epochs' : 'steps'}
+                  label={epochMode ? 'Epochs' : 'Steps'}
+                  className="pt-2"
+                  value={epochMode ? train.epochs ?? null : train.steps}
+                  onChange={value => setJobConfig(Math.floor(value ?? 1), epochMode
+                    ? 'config.process[0].train.epochs'
+                    : 'config.process[0].train.steps')}
                   min={1}
                   required
                 />
+                {epochMode && trainResolutionCount > 0 && (
+                  <p className="text-xs text-gray-400 mt-1">
+                    {((train.epochs ?? 0) / trainResolutionCount).toFixed(1)} epochs per resolution across{' '}
+                    {trainResolutionCount} training resolution{trainResolutionCount === 1 ? '' : 's'}.
+                  </p>
+                )}
+                <SelectInput
+                  label="Attention Backend"
+                  className="pt-2"
+                  value={train.attention_backend ?? 'native'}
+                  onChange={value => setJobConfig(value, 'config.process[0].train.attention_backend')}
+                  options={[
+                    { value: 'native', label: 'Native / PyTorch SDPA' },
+                    { value: 'flash', label: 'FlashAttention 2' },
+                    { value: '_flash_3', label: 'FlashAttention 3' },
+                    { value: 'xformers', label: 'xFormers' },
+                    { value: 'sage', label: 'SageAttention' },
+                  ]}
+                />
+                <Checkbox
+                  label="Gradient Checkpointing"
+                  className="pt-3"
+                  checked={train.gradient_checkpointing ?? true}
+                  onChange={value => setJobConfig(value, 'config.process[0].train.gradient_checkpointing')}
+                />
+                {(train.gradient_checkpointing ?? true) && (
+                  <div className="grid grid-cols-2 gap-x-2">
+                    {resolutions.map(res => (
+                      <NumberInput
+                        key={res}
+                        label={`${res}px (%)`}
+                        value={train.gradient_checkpointing_by_resolution?.[res] ?? train.gradient_checkpointing_percent ?? 100}
+                        onChange={value => setJobConfig(
+                          Math.round(value ?? 100),
+                          `config.process[0].train.gradient_checkpointing_by_resolution.${res}`,
+                        )}
+                        min={0}
+                        max={100}
+                        required
+                      />
+                    ))}
+                  </div>
+                )}
               </div>
               <div>
                 <SelectInput
                   label="Optimizer"
-                  value={jobConfig.config.process[0].train.optimizer}
-                  onChange={value => setJobConfig(value, 'config.process[0].train.optimizer')}
+                  value={optimizer}
+                  onChange={value => {
+                    setEmptyBetaIdx(null);
+                    const params = { ...train.optimizer_params };
+                    delete params.fused;
+                    if (!BETA_OPTIMIZERS.has(value)) delete params.betas;
+                    else if (params.betas && value !== 'ademamix8bit') params.betas = params.betas.slice(0, 2);
+                    setJobConfig(params, 'config.process[0].train.optimizer_params');
+                    setJobConfig(value, 'config.process[0].train.optimizer');
+                  }}
                   options={[
                     { value: 'adafactor', label: 'Adafactor' },
                     { value: 'adam', label: 'Adam' },
+                    { value: 'adam8bit', label: 'Adam8Bit' },
                     { value: 'adamw', label: 'AdamW' },
+                    { value: 'adamw_fused', label: 'AdamW (Fused)' },
+                    { value: 'ademamix8bit', label: 'AdEMAMix 8Bit' },
+                    { value: 'lion', label: 'Lion' },
+                    { value: 'lion8bit', label: 'Lion 8Bit' },
                     { value: 'adamw8bit', label: 'AdamW8Bit' },
                     { value: 'automagic', label: 'Automagic' },
                     { value: 'automagic2', label: 'Automagic v2' },
@@ -801,6 +913,36 @@ export default function SimpleJob({
                     { value: 'prodigy8bit', label: 'Prodigy8Bit' },
                   ]}
                 />
+                {BETA_OPTIMIZERS.has(optimizer) && (
+                  <div className="grid grid-cols-2 gap-2">
+                    {[0, 1].map(index => (
+                      <NumberInput
+                        key={index}
+                        label={index === 0 ? 'Beta 1' : 'Beta 2'}
+                        value={emptyBetaIdx === index ? null : betas?.[index] ?? null}
+                        placeholder="Default"
+                        allowEmpty
+                        min={0}
+                        max={0.9999999999999999}
+                        onChange={value => {
+                          if (value === null) {
+                            if (!betas || emptyBetaIdx === 1 - index) {
+                              setEmptyBetaIdx(null);
+                              setJobConfig(undefined, 'config.process[0].train.optimizer_params.betas');
+                            } else {
+                              setEmptyBetaIdx(index);
+                            }
+                            return;
+                          }
+                          setEmptyBetaIdx(null);
+                          const next = betas ? [...betas] : [0.9, optimizer.startsWith('lion') ? 0.99 : 0.999];
+                          next[index] = value;
+                          setJobConfig(next, 'config.process[0].train.optimizer_params.betas');
+                        }}
+                      />
+                    ))}
+                  </div>
+                )}
                 <NumberInput
                   label="Learning Rate"
                   className="pt-2"
@@ -816,14 +958,11 @@ export default function SimpleJob({
                   value={jobConfig.config.process[0].train.lr_scheduler}
                   onChange={value => {
                     setJobConfig(value, 'config.process[0].train.lr_scheduler');
-                    if (WARMUP_LR_SCHEDULERS.has(value)) {
-                      setJobConfig(
-                        jobConfig.config.process[0].train.lr_scheduler_params?.num_warmup_steps ?? 0,
-                        'config.process[0].train.lr_scheduler_params.num_warmup_steps',
-                      );
-                    } else {
-                      setJobConfig({}, 'config.process[0].train.lr_scheduler_params');
-                    }
+                    const params = { ...train.lr_scheduler_params };
+                    if (WARMUP_LR_SCHEDULERS.has(value)) params.num_warmup_steps ??= 0;
+                    else delete params.num_warmup_steps;
+                    if (!COSINE_LR_SCHEDULERS.has(value)) delete params.min_lr_ratio;
+                    setJobConfig(params, 'config.process[0].train.lr_scheduler_params');
                   }}
                   options={[
                     { value: 'constant', label: 'Constant' },
@@ -847,7 +986,20 @@ export default function SimpleJob({
                     }
                     placeholder="eg. 100"
                     min={0}
-                    max={jobConfig.config.process[0].train.steps}
+                    max={epochMode ? undefined : train.steps}
+                    required
+                  />
+                )}
+                {COSINE_LR_SCHEDULERS.has(train.lr_scheduler) && (
+                  <NumberInput
+                    label="Min LR (%)"
+                    className="pt-2"
+                    value={Number(((train.lr_scheduler_params?.min_lr_ratio ?? 0) * 100).toFixed(8))}
+                    onChange={value => setJobConfig(
+                      (value ?? 0) / 100, 'config.process[0].train.lr_scheduler_params.min_lr_ratio',
+                    )}
+                    min={0}
+                    max={100}
                     required
                   />
                 )}
@@ -1094,6 +1246,7 @@ export default function SimpleJob({
                       resolution: 1024,
                       validate_every_n_steps: 1,
                       validation_sigmas: [0.5],
+                      save_best_validation: false,
                     },
                     'config.process[0].train.validation_config',
                   );
@@ -1112,6 +1265,12 @@ export default function SimpleJob({
                     <span className="font-bold text-gray-300">do not include the validation images in the dataset</span>
                     . They must be images containing the concept you want to train, but not an image trained on.
                   </p>
+                  <Checkbox
+                    label="Save Best Validation Checkpoint"
+                    className="mb-3"
+                    checked={validationConfig.save_best_validation ?? false}
+                    onChange={value => setJobConfig(value, 'config.process[0].train.validation_config.save_best_validation')}
+                  />
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
                     <NumberInput
                       label="Validate Every"

@@ -75,6 +75,8 @@ export async function POST(request: Request) {
     }
 
     if (id) {
+      // Dataset or duration edits invalidate the loader-derived epoch total.
+      if (job_config?.config?.process?.[0]?.train) extra.total_steps = null;
       // Update existing training
       const training = await prisma.job.update({
         where: { id },

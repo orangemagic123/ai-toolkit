@@ -394,6 +394,7 @@ class ValidationItem:
 
 class ValidationConfig:
     def __init__(self, **kwargs):
+        self.save_best_validation: bool = kwargs.get('save_best_validation', False)
         self.validation_items: List[ValidationItem] = [
             item if isinstance(item, ValidationItem) else ValidationItem(**item)
             for item in kwargs.get('validation_items', [])
@@ -427,6 +428,12 @@ class TrainConfig:
         self.content_or_style: ContentOrStyleType = kwargs.get('content_or_style', 'balanced')
         self.content_or_style_reg: ContentOrStyleType = kwargs.get('content_or_style', 'balanced')
         self.steps: int = kwargs.get('steps', 1000)
+        self.train_duration_unit = kwargs.get('train_duration_unit', 'steps')
+        self.epochs: Optional[int] = kwargs.get('epochs')
+        if self.train_duration_unit not in ('steps', 'epochs'):
+            raise ValueError("train_duration_unit must be 'steps' or 'epochs'")
+        if self.train_duration_unit == 'epochs' and (type(self.epochs) is not int or self.epochs < 1):
+            raise ValueError("Epoch mode requires a positive integer train.epochs")
         self.lr = kwargs.get('lr', 1e-6)
         self.unet_lr = kwargs.get('unet_lr', self.lr)
         self.text_encoder_lr = kwargs.get('text_encoder_lr', self.lr)
@@ -460,6 +467,11 @@ class TrainConfig:
         self.skip_first_sample = kwargs.get('skip_first_sample', False)
         self.force_first_sample = kwargs.get('force_first_sample', False)
         self.gradient_checkpointing = kwargs.get('gradient_checkpointing', True)
+        self.gradient_checkpointing_percent = max(0, min(100, int(kwargs.get('gradient_checkpointing_percent', 100))))
+        self.gradient_checkpointing_by_resolution = {
+            int(res): max(0, min(100, int(pct)))
+            for res, pct in (kwargs.get('gradient_checkpointing_by_resolution') or {}).items()
+        }
         self.weight_jitter = kwargs.get('weight_jitter', 0.0)
         self.merge_network_on_save = kwargs.get('merge_network_on_save', False)
         self.merge_network_on_save_strength = kwargs.get('merge_network_on_save_strength', 1.0)
