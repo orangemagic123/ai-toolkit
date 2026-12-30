@@ -1,4 +1,5 @@
 import os
+from contextlib import nullcontext
 from typing import List, Optional
 
 import torch
@@ -222,6 +223,17 @@ class AnimaEmbedsToImageBlocks(SequentialPipelineBlocks):
 
 class AnimaModel(BaseModel):
     arch = "anima"
+    training_loop = None
+
+    def configure_training_loop(self, config):
+        from .training_loop import AnimaTrainingLoop, LoopSettings
+        opt = LoopSettings.parse(config)
+        if opt.enabled and self.model_config.compile and not self.model_config.block_compile:
+            raise ValueError("Anima Loop requires block compilation or Compile Model off.")
+        if (opt.enabled and self.model_config.layer_offloading
+                and self.model_config.layer_offloading_transformer_percent > 0):
+            raise ValueError("Disable transformer layer offloading for Anima Loop.")
+        self.training_loop = AnimaTrainingLoop(opt) if opt.enabled else None
 
     def __init__(
         self,
@@ -275,6 +287,9 @@ class AnimaModel(BaseModel):
         # Aspect-ratio buckets can exceed diffusers' fixed Cosmos RoPE sequence
         # length even when their total pixel area is within the training target.
         install_dynamic_cosmos_rope(transformer)
+        if self.training_loop is not None:
+            self.training_loop.opt.check_depth(len(transformer.transformer_blocks))
+            self.print_and_status_update(self.training_loop.report())
 
         # quantize + offload + placement, all driven by model_config
         transformer.aitk_post_load(**self.component_load_kwargs("transformer"))
@@ -415,8 +430,12 @@ class AnimaModel(BaseModel):
             pipeline.vae.to(self.device_torch, dtype=self.vae_torch_dtype)
         pipeline.guider.guidance_scale = gen_config.guidance_scale
 
+        generate = pipeline
+        if self.training_loop is not None and self.training_loop.opt.apply_to_samples:
+            from functools import partial
+            generate = partial(self.training_loop.sample, pipeline)
         try:
-            return pipeline(
+            return generate(
                 qwen_prompt_embeds=conditional_embeds.text_embeds,
                 qwen_attention_mask=conditional_embeds.attention_mask,
                 t5_input_ids=conditional_embeds.t5_input_ids,
@@ -449,6 +468,13 @@ class AnimaModel(BaseModel):
             self.trainable_model.transformer.to(self.device_torch)
 
         latent_model_input = latent_model_input.unsqueeze(2).to(self.device_torch, dtype=self.torch_dtype)
+        loop = getattr(self, "training_loop", None)
+        scope = nullcontext()
+        if loop is not None:
+            scope = loop.scope(
+                self.trainable_model.transformer, timestep, latent_model_input.shape[0],
+                scale=1000. / self.noise_scheduler.config.num_train_timesteps,
+            )
         timestep = (timestep / self.noise_scheduler.config.num_train_timesteps).to(self.device_torch, self.torch_dtype)
         prompt_embeds = self._condition_prompt_embeds(text_embeddings, dtype=self.torch_dtype)
         padding_mask = latent_model_input.new_zeros(
@@ -459,13 +485,14 @@ class AnimaModel(BaseModel):
             dtype=self.torch_dtype,
         )
 
-        noise_pred = self.model(
-            hidden_states=latent_model_input,
-            timestep=timestep,
-            encoder_hidden_states=prompt_embeds,
-            padding_mask=padding_mask,
-            return_dict=False,
-        )[0]
+        with scope:
+            noise_pred = self.model(
+                hidden_states=latent_model_input,
+                timestep=timestep,
+                encoder_hidden_states=prompt_embeds,
+                padding_mask=padding_mask,
+                return_dict=False,
+            )[0]
 
         return noise_pred.squeeze(2)
 

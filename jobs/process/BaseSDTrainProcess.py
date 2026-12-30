@@ -2044,6 +2044,14 @@ class BaseSDTrainProcess(BaseTrainProcess):
             noise_scheduler=sampler,
         )
         
+        if self.train_config.anima_loop is not None:
+            if not isinstance(self.train_config.anima_loop, dict):
+                raise ValueError("train.anima_loop must be a mapping")
+            if self.train_config.anima_loop.get("enabled", False) is not False:
+                if self.model_config.arch != "anima":
+                    raise ValueError("train.anima_loop is only supported by Anima")
+                self.sd.configure_training_loop(self.train_config.anima_loop)
+
         self.hook_after_sd_init_before_load()
         # run base sd process run
         self.sd.load_model()

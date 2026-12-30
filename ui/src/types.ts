@@ -184,7 +184,30 @@ export interface ValidationConfig {
   validation_sigmas?: number[];
 }
 
+export interface AnimaLoopConfig {
+  enabled: boolean;
+  mode: 'layer' | 'range';
+  first_block: number;
+  last_block: number;
+  passes: number;
+  strength: number;
+  probability: number;
+  window: 'progress' | 'timestep';
+  start_percent: number;
+  end_percent: number;
+  ref_steps: number;
+  shift: number;
+  min_timestep: number;
+  max_timestep: number;
+  apply_to_samples: boolean;
+}
+
 export interface TrainConfig {
+  anima_loop?: AnimaLoopConfig;
+  min_denoising_steps?: number;
+  max_denoising_steps?: number;
+  num_train_timesteps?: number;
+  first_timestep_chance?: number;
   short_and_long_captions?: boolean;
   short_and_long_captions_encoder_split?: boolean;
   batch_size: number;

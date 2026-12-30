@@ -1,0 +1,105 @@
+import type { AnimaLoopConfig, ProcessConfig } from '@/types';
+
+export const defaultAnimaLoop: AnimaLoopConfig = {
+  enabled: false,
+  mode: 'layer',
+  first_block: 10,
+  last_block: 17,
+  passes: 2,
+  strength: 1,
+  probability: 1,
+  window: 'progress',
+  start_percent: 0,
+  end_percent: 0.4,
+  ref_steps: 30,
+  shift: 3,
+  min_timestep: 819,
+  max_timestep: 1000,
+  apply_to_samples: false,
+};
+
+export const animaDepth = (arch?: string) => (arch === 'anima' ? 28 : arch === 'anima:2.9b' ? 40 : 0);
+export const stepIndex = (p: number, steps: number) => Math.ceil(p * steps - 1e-7);
+
+function boundary(percent: number, cfg: AnimaLoopConfig) {
+  const i = stepIndex(percent, cfg.ref_steps);
+  if (i >= cfg.ref_steps) return 0;
+  const u = 1 - Math.floor(i * (1000 / cfg.ref_steps)) / 1000;
+  return Math.floor((1000 * cfg.shift * u) / (1 + (cfg.shift - 1) * u) + 1e-7);
+}
+
+// Integer training timesteps in (sigma_stop, sigma_start], or inclusive custom bounds.
+export function loopTimesteps(c: AnimaLoopConfig): [number, number] {
+  if (c.window === 'timestep') return [c.min_timestep, c.max_timestep];
+  return [boundary(c.end_percent, c) + 1, boundary(c.start_percent, c)];
+}
+
+// BaseSDTrainProcess samples flowmatch indices with an exclusive upper limit.
+// Exclude nonuniform schedules and account for a forced full-noise first step.
+export function loopShare(proc: ProcessConfig, lo: number, hi: number, probability: number): number | null {
+  const train = proc.train;
+  if (
+    (train.content_or_style || 'balanced') !== 'balanced' ||
+    !['weighted', 'linear'].includes(train.timestep_type) ||
+    train.noise_scheduler !== 'flowmatch' ||
+    (train.num_train_timesteps ?? 1000) !== 1000
+  )
+    return null;
+  const first = Math.max(0, train.min_denoising_steps ?? 0);
+  const end = Math.min(999, train.max_denoising_steps ?? 999);
+  if (end < first) return null;
+  const n = Math.max(1, end - first);
+  const hits = Math.max(0, Math.min(first + n, 1001 - lo) - Math.max(first, 1000 - hi));
+  const forced = Math.min(1, Math.max(0, train.first_timestep_chance ?? 0));
+  return (((1 - forced) * hits) / n + (hi >= 1000 && lo <= 1000 ? forced : 0)) * probability;
+}
+
+export function animaLoopError(proc?: ProcessConfig): string | null {
+  const raw = proc?.train?.anima_loop;
+  if (raw == null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) return '루프 설정은 객체로 입력하세요.';
+  if (raw.enabled === false || raw.enabled === undefined) return null;
+  const cfg = { ...defaultAnimaLoop, ...raw };
+  const model = proc?.model;
+  const depth = animaDepth(model?.arch);
+  if (!depth) return '루프 학습은 Anima 모델에서 사용할 수 있습니다.';
+  if (Object.keys(raw).some(k => !Object.prototype.hasOwnProperty.call(defaultAnimaLoop, k))) {
+    return '지원하지 않는 루프 설정 항목이 있습니다. Advanced 설정을 확인하세요.';
+  }
+  if (cfg.enabled !== true || typeof cfg.apply_to_samples !== 'boolean')
+    return '루프 스위치에는 true 또는 false를 사용하세요.';
+  if (!['layer', 'range'].includes(cfg.mode) || !['progress', 'timestep'].includes(cfg.window))
+    return '반복 방식과 적용 구간을 확인하세요.';
+  const valid = (n: number, lo: number, hi: number) => Number.isFinite(n) && n >= lo && n <= hi;
+  const whole = (n: number, lo: number, hi: number) => Number.isInteger(n) && valid(n, lo, hi);
+  if (
+    !whole(cfg.first_block, 0, depth - 1) ||
+    !whole(cfg.last_block, 0, depth - 1) ||
+    cfg.first_block > cfg.last_block
+  )
+    return `블록 번호는 0~${depth - 1} 사이의 정수로, 시작 블록이 끝 블록보다 작거나 같아야 합니다.`;
+  if (!whole(cfg.passes, 1, 8)) return '총 통과 횟수는 1~8 사이의 정수로 입력하세요.';
+  if (!valid(cfg.strength, 0, 1)) return '반복 강도는 0~1 사이로 입력하세요.';
+  if (!valid(cfg.probability, 0, 1)) return '학습 적용 확률은 0~100% 사이로 입력하세요.';
+  if (!whole(cfg.ref_steps, 1, 1000) || !valid(cfg.shift, 0.01, 100))
+    return '기준 스텝은 1~1000, Shift는 0.01~100 사이로 입력하세요.';
+  if (!valid(cfg.start_percent, 0, 1) || !valid(cfg.end_percent, 0, 1))
+    return '적용 시작과 종료는 0~1 사이로 입력하세요.';
+  if (!whole(cfg.min_timestep, 1, 1000) || !whole(cfg.max_timestep, 1, 1000))
+    return 'Timestep은 1~1000 사이의 정수로 입력하세요.';
+  if (cfg.window === 'timestep' && cfg.min_timestep > cfg.max_timestep)
+    return '최소 Timestep이 최대값보다 클 수 없습니다.';
+  if (
+    cfg.window === 'progress' &&
+    stepIndex(cfg.start_percent, cfg.ref_steps) >= stepIndex(cfg.end_percent, cfg.ref_steps)
+  )
+    return '적용 구간에 기준 샘플링 스텝이 한 개 이상 들어가야 합니다.';
+  const [lo, hi] = loopTimesteps(cfg);
+  if (lo > hi && ['weighted', 'linear'].includes(proc?.train?.timestep_type || ''))
+    return '해당 구간에 정수 Timestep이 없습니다. 구간을 넓혀 주세요.';
+  if (model?.compile && !model?.block_compile)
+    return '블록 단위 컴파일을 사용하거나 Compile Model을 꺼 주세요.';
+  if (model?.layer_offloading && (model.layer_offloading_transformer_percent ?? 1) > 0)
+    return '반복 블록을 GPU에 유지하려면 Transformer 레이어 오프로딩을 꺼 주세요.';
+  return null;
+}

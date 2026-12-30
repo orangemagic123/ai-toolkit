@@ -1,6 +1,7 @@
 import { GroupedSelectOption, JobConfig, SelectOption } from '@/types';
 import { ModelArch } from './options';
 import { objectCopy } from '@/utils/basic';
+import { animaDepth } from '@/utils/animaLoop';
 
 const expandDatasetDefaults = (
   defaults: { [key: string]: any },
@@ -66,6 +67,9 @@ export const handleModelArchChange = (
 
   // set new model
   setJobConfig(newArchName, 'config.process[0].model.arch');
+  if (animaDepth(currentArchName) && !animaDepth(newArchName)) {
+    setJobConfig(undefined, 'config.process[0].train.anima_loop');
+  }
 
   // update datasets
   const hasControlPath = newArch?.additionalSections?.includes('datasets.control_path') || false;

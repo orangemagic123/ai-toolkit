@@ -20,6 +20,7 @@ import SimpleJob from './SimpleJob';
 import AdvancedConfigEditor from '@/components/AdvancedConfigEditor';
 import ErrorBoundary from '@/components/ErrorBoundary';
 import { apiClient } from '@/utils/api';
+import { animaLoopError } from '@/utils/animaLoop';
 
 const isDev = process.env.NODE_ENV === 'development';
 
@@ -150,6 +151,11 @@ export default function TrainingForm() {
 
   const saveJob = async () => {
     if (status === 'saving') return;
+    const error = jobConfig.config.process.map(animaLoopError).find(Boolean);
+    if (error) {
+      alert(error);
+      return;
+    }
     setStatus('saving');
 
     apiClient

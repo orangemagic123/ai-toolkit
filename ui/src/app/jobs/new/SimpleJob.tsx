@@ -28,6 +28,7 @@ import { IoFlaskSharp } from 'react-icons/io5';
 import { isMac } from '@/helpers/basic';
 import CaptionSettings from './CaptionSettings';
 import LayerExclusions from './LayerExclusions';
+import AnimaLoop from './AnimaLoop';
 import { captionSettingsErrors } from './captionConfig';
 
 const WARMUP_LR_SCHEDULERS = new Set(['constant_with_warmup', 'cosine_with_warmup']);
@@ -1223,6 +1224,10 @@ export default function SimpleJob({
             </div>
           </Card>
         </div>
+        <AnimaLoop
+          processConfig={jobConfig.config.process[0]}
+          onChange={value => setJobConfig(value, 'config.process[0].train.anima_loop')}
+        />
         <div>
           {!isLlmModel && (
             <Card
