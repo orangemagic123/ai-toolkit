@@ -24,6 +24,8 @@ from typing import Dict, List, Optional, Tuple
 import torch
 from safetensors.torch import load_file
 
+from toolkit.topk_lora import topk_features, unpack_adapter
+
 _A_SUFFIXES = (".lora_A.weight", ".lora_down.weight", ".lora_A.default.weight")
 _B_SUFFIXES = (".lora_B.weight", ".lora_up.weight", ".lora_B.default.weight")
 _KRON_PARTS = ("lokr_w1", "lokr_w1_a", "lokr_w1_b", "lokr_t1", "lokr_w2", "lokr_w2_a", "lokr_w2_b", "lokr_t2")
@@ -90,6 +92,8 @@ class LoRAEntry:
         self.diff: Optional[torch.Tensor] = None
         self.diff_b: Optional[torch.Tensor] = None
         self.kron: Optional[Dict[str, torch.Tensor]] = None  # lokr parts by name
+        self.topk = None
+        self.dora_scale = None
 
     @property
     def scale(self) -> float:
@@ -123,6 +127,8 @@ class LoRAEntry:
 
     def delta(self, strength: float, device, dtype=torch.float32) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
         """(weight delta, bias delta) at this strength, full precision."""
+        if self.topk is not None:
+            raise ValueError("TopKLoRA needs hook mode, it is not a fixed weight delta")
         dw = None
         if self.A is not None and self.B is not None:
             A = self.A.to(device=device, dtype=dtype)
@@ -143,6 +149,29 @@ class LoRAEntry:
         db = self.diff_b.to(device=device, dtype=dtype) * strength if self.diff_b is not None else None
         return dw, db
 
+    @torch.no_grad()
+    def dora_correction(self, x, output, parts, magnitude, strength):
+        # Mirror LokrModule._call_forward: round the delta to the base dtype
+        # before the FP32 row norm. Scaling the output instead drifts in bf16.
+        module = self.module
+        weight = module.dequantize_weight() if getattr(module, "is_ostris_quantized", False) else module.weight
+        if hasattr(weight, "dequantize") and type(weight) not in (torch.Tensor, torch.nn.Parameter):
+            weight = weight.dequantize()
+        weight = weight.detach().to(x.device)
+        w1, w2 = _kron_factors(parts)
+        dw = torch.kron(w1.contiguous(), w2.contiguous()) * self.scale
+        combined = (weight + dw.to(weight.dtype) * strength).float()
+        norm = torch.linalg.vector_norm(combined, dim=1, keepdim=True).clamp_min(torch.finfo(torch.float32).eps)
+        ratio = 1 + strength * (magnitude.reshape(-1, 1) / norm - 1)
+        adjusted = (combined * ratio).to(weight.dtype)
+        bias = getattr(module, "bias", None)
+        if bias is not None:
+            bias = bias.to(weight)
+        inp = x.to(weight.dtype)
+        # Preserve deltas from other active hooks. Cache factors, never full matrices.
+        residual = output.float() - torch.nn.functional.linear(inp, weight, bias).float()
+        return (torch.nn.functional.linear(inp, adjusted, bias).float() + residual).to(output.dtype)
+
 
 class InferenceLoRA:
     def __init__(self, path: str, strength: float = 1.0, name: Optional[str] = None):
@@ -156,6 +185,7 @@ class InferenceLoRA:
         self.num_skipped_keys = 0  # keys with no recognized lora/diff/lokr suffix
         self.convert_error: Optional[str] = None
         self._hooks: List = []
+        self.topk_info = None
 
     # ---- loading / key resolution ----
     def load(self, holder, status_fn=None) -> "InferenceLoRA":
@@ -170,17 +200,25 @@ class InferenceLoRA:
             status_fn(f"Loading LoRA {self.name} from {self.local_path}")
         sd = load_file(self.local_path)
         self.num_keys = len(sd)
+        sd, self.topk_info = unpack_adapter(sd)
+        if self.topk_info and getattr(holder, "arch", "anima") != "anima":
+            raise ValueError("This TopKLoRA file requires an Anima model")
         convert = getattr(holder, "convert_lora_weights_before_load", None)
         if callable(convert):
             try:
                 sd = convert(sd)
             except Exception as e:
+                if self.topk_info is not None:
+                    raise ValueError("Failed to convert Anima TopKLoRA module names") from e
                 self.convert_error = f"{type(e).__name__}: {e}"
         roots = self._roots(holder)
         grouped: Dict[Tuple[int, str], dict] = {}
         self.num_skipped_keys = 0
         for key, tensor in sd.items():
-            base, part = self._split(key)
+            if self.topk_info is not None and key.endswith(".dora_scale"):
+                base, part = key.removesuffix(".dora_scale"), "dora_scale"
+            else:
+                base, part = self._split(key)
             if part is None:
                 self.num_skipped_keys += 1
                 continue
@@ -189,6 +227,10 @@ class InferenceLoRA:
         self.unmatched = []
         for base, parts in grouped.items():
             module, name = self._resolve(base, roots)
+            if module is None and self.topk_info is not None:
+                strip = getattr(holder, "_strip_ai_toolkit_wrapper_prefix", None)
+                if strip is not None:
+                    module, name = self._resolve(strip(base), roots)
             if module is None:
                 self.unmatched.append(base)
                 continue
@@ -209,6 +251,25 @@ class InferenceLoRA:
             if alpha is not None:
                 e.alpha = float(alpha.flatten()[0])
             w_shape = getattr(getattr(module, "weight", None), "shape", None)
+            if self.topk_info is not None:
+                info = self.topk_info
+                opt = info["config"]
+                if e.A is not None or e.B is not None:
+                    if (e.A is None or e.B is None or e.A.ndim != 2 or e.B.ndim != 2
+                            or e.A.shape[0] != opt.rank or e.B.shape[1] != opt.rank
+                            or e.kron is not None or not opt.selects("." + name)):
+                        raise ValueError(f"Invalid TopKLoRA pair at {name}")
+                    e.topk = info
+                elif e.kron is not None:
+                    if info["type"] != "lokr" or not e.kron_is_linear:
+                        raise ValueError(f"Unsupported TopKLoRA hybrid module at {name}")
+                    e.dora_scale = parts.get("dora_scale")
+                    if info["use_dora"] != (e.dora_scale is not None):
+                        raise ValueError(f"TopKLoRA hybrid DoRA setting differs at {name}")
+                    if e.dora_scale is not None and e.dora_scale.numel() != e.kron_shape()[0]:
+                        raise ValueError(f"Invalid DoRA magnitude at {name}")
+                else:
+                    raise ValueError(f"Missing TopKLoRA weights at {name}")
             if e.A is not None and e.B is not None and e.A.dim() == 2:
                 if w_shape is not None and (e.B.shape[0] != w_shape[0] or e.A.shape[1] != w_shape[1]):
                     self.unmatched.append(f"{base} (shape {tuple(e.B.shape[0:1]) + tuple(e.A.shape[1:])} vs {tuple(w_shape)})")
@@ -220,6 +281,10 @@ class InferenceLoRA:
             if e.A is None and e.kron is None and e.diff is None and e.diff_b is None:
                 continue
             self.entries.append(e)
+        if self.topk_info is not None and (
+            self.unmatched or self.num_skipped_keys or not any(e.topk is not None for e in self.entries)
+        ):
+            raise ValueError(f"TopKLoRA cannot be partially loaded. Check the model and file: {self.unmatched[:3]}")
         return self
 
     @staticmethod
@@ -304,6 +369,14 @@ class InferenceLoRA:
                     if x is None:
                         return output
                     key = (x.device, x.dtype)
+                    if entry.dora_scale is not None:
+                        if key not in cache:
+                            cache.clear()
+                            cache[key] = (
+                                {n: t.to(x.device, torch.float32) for n, t in entry.kron.items()},
+                                entry.dora_scale.to(x.device, torch.float32),
+                            )
+                        return entry.dora_correction(x, output, *cache[key], lora.strength)
                     if key not in cache:
                         cache.clear()
                         cache[key] = (
@@ -316,7 +389,10 @@ class InferenceLoRA:
                     A, B, diff, diff_b, kron = cache[key]
                     add = None
                     if A is not None and B is not None:
-                        add = ((x @ A.t()) @ B.t()) * (entry.scale * lora.strength)
+                        z = x @ A.t()
+                        if entry.topk is not None:
+                            z = topk_features(z, entry.topk["k"], entry.topk["config"], training=False)
+                        add = (z @ B.t()) * (entry.scale * lora.strength)
                     if kron is not None:
                         dk = _kron_apply(x, kron) * (entry.scale * lora.strength)
                         add = dk if add is None else add + dk
@@ -348,6 +424,8 @@ class InferenceLoRA:
         weights: dequantize -> add -> requantize on the stored grid with
         stochastic rounding (int8 backends), nearest otherwise. Plain weights
         in bf16/fp16 on cuda: stochastic rounding via copy_stochastic."""
+        if self.topk_info is not None:
+            raise ValueError("Select hook mode for TopKLoRA. Static merging is unsupported.")
         from toolkit.optimizers.optimizer_utils import copy_stochastic
 
         merged = 0
@@ -453,6 +531,8 @@ class LoRAStack:
         return self
 
     def apply(self, status_fn=None):
+        if self.mode == "merge" and any(getattr(lora, "topk_info", None) for lora in self.loras):
+            raise ValueError("TopKLoRA requires hook mode. No weights were merged.")
         touched = set()
         for lora in self.loras:
             if self.mode == "merge":

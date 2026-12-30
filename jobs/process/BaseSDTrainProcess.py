@@ -47,6 +47,7 @@ from toolkit.embedding import Embedding
 from toolkit.image_utils import show_tensors, show_latents, reduce_contrast
 from toolkit.ip_adapter import IPAdapter
 from toolkit.lora_special import LoRASpecialNetwork
+from toolkit.topk_lora import validate_training as validate_topk_training
 from toolkit.lorm import convert_diffusers_unet_to_lorm, count_parameters, print_lorm_extract_details, \
     lorm_ignore_if_contains, lorm_parameter_threshold, LORM_TARGET_REPLACE_MODULE
 from toolkit.lycoris_special import LycorisSpecialNetwork
@@ -138,6 +139,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
         # update modelconfig dtype to match train
         model_config['dtype'] = self.train_config.dtype
         self.model_config = ModelConfig(**model_config)
+        validate_topk_training(self.network_config, self.model_config, self.train_config)
 
         self.save_config = SaveConfig(**self.get_conf('save', {}))
         self.sample_config = SampleConfig(**self.get_conf('sample', {}))
@@ -2044,6 +2046,14 @@ class BaseSDTrainProcess(BaseTrainProcess):
             noise_scheduler=sampler,
         )
         
+        if self.train_config.anima_loop is not None:
+            if not isinstance(self.train_config.anima_loop, dict):
+                raise ValueError("train.anima_loop must be a mapping")
+            if self.train_config.anima_loop.get("enabled", False) is not False:
+                if self.model_config.arch != "anima":
+                    raise ValueError("train.anima_loop is only supported by Anima")
+                self.sd.configure_training_loop(self.train_config.anima_loop)
+
         self.hook_after_sd_init_before_load()
         # run base sd process run
         self.sd.load_model()
@@ -2583,6 +2593,11 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
         flush()
         self.last_save_step = self.step_num
+        # K follows the same absolute iteration as the resolved epoch/step schedule.
+        # Only advance it between forwards, never within checkpoint recomputation.
+        topk_network = self.network if getattr(self.network, "topk_lora", None) is not None else None
+        if topk_network is not None:
+            topk_network.set_topk_progress(self.step_num, self.train_config.steps)
         ### HOOK ###
         self.hook_before_train_loop()
 
@@ -2892,6 +2907,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 self.train_config.do_cfg = True
                 self.train_config.cfg_scale = value_map(random.random(), 0, 1, 1.0, self.train_config.max_cfg_scale)
             self.step_num = step
+            if topk_network is not None and step != start_step_num:
+                topk_network.set_topk_progress(step, self.train_config.steps)
             # default to true so various things can turn it off
             self.is_grad_accumulation_step = True
             if self.train_config.free_u:

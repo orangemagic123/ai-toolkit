@@ -11,6 +11,7 @@ from diffusers import UNet2DConditionModel, PixArtTransformer2DModel, AuraFlowTr
 from optimum.quanto import QTensor
 from transformers import CLIPTextModel
 from toolkit.models.lokr import LokrModule
+from toolkit.topk_lora import topk_features
 from toolkit.util.layer_filter import LayerFilter
 
 from .config_modules import NetworkConfig
@@ -205,6 +206,23 @@ class LoRAModule(ToolkitModuleMixin, ExtractableModuleMixin, torch.nn.Module):
             print(org_forwarded.size())
             print(scaled_lora_output.size())
             raise e
+
+
+class TopKLoRAModule(LoRAModule):
+    """Preserve ordinary LoRA's autocast, multiplier handling, and optimizer groups."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.can_merge_in = False
+
+    def _lora_down_forward(self, x):
+        network = self.network_ref()
+        return topk_features(
+            self.lora_down(x), network.topk_k, network.topk_lora, training=self.training,
+        )
+
+    def merge_in(self, merge_weight=1.0):
+        raise ValueError("TopKLoRA requires dynamic per-token routing and cannot be merged")
 
 
 def _is_quantized_tensor(t) -> bool:
@@ -442,7 +460,20 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
         # Keep DoRA independent from the adapter factorization. `dora` remains
         # accepted as a legacy alias for LoRA + DoRA.
         self.network_type = "lora" if requested_network_type == "dora" else network_type
-        if self.use_dora:
+        self.topk_lora = getattr(self.network_config, "topk_lora", None)
+        if self.network_type.lower() == "topklora" and self.topk_lora is None:
+            raise ValueError("TopKLoRA requires a matching NetworkConfig")
+        if self.topk_lora is not None:
+            if self.network_type.lower() not in ("topklora", "lokr") or self.network_type.lower() != self.network_config.type:
+                raise ValueError("TopKLoRA requires type topklora or a matching LoKr network")
+            if train_text_encoder or not train_unet or full_train_in_out or is_lorm or is_ara:
+                raise ValueError("TopKLoRA targets diffusion model linear layers only")
+            if not is_transformer or getattr(base_model, "arch", "anima") != "anima":
+                raise ValueError("TopKLoRA requires an Anima transformer")
+            if self.use_dora and self.network_type.lower() != "lokr":
+                raise ValueError("DoRA is only applied to the LoKr branch of hybrid TopKLoRA")
+            self.topk_k = self.topk_lora.k_start if self.topk_lora.anneal_fraction else self.topk_lora.k
+        if self.use_dora or self.topk_lora is not None:
             self.can_merge_in = False
         if ignore_if_contains is None:
             ignore_if_contains = []
@@ -692,7 +723,15 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
                                 continue
                             module_kwargs = {}
                             
-                            if self.network_type.lower() == "lokr":
+                            selected_class = module_class
+                            if self.topk_lora is not None and is_linear and self.topk_lora.selects(clean_name):
+                                selected_class = TopKLoRAModule
+                                # The full-rank LoKr sentinel must never become a LoRA dimension.
+                                dim = self.topk_lora.rank
+                                alpha = self.topk_lora.resolved_alpha
+                            elif self.network_type.lower() == "topklora":
+                                continue
+                            elif self.network_type.lower() == "lokr":
                                 module_kwargs["factor"] = self.network_config.lokr_factor
                                 module_kwargs["weight_decompose"] = self.use_dora
                             
@@ -702,7 +741,7 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
                             if self.nora_mode != "off":
                                 module_kwargs["nora_mode"] = self.nora_mode
 
-                            lora = module_class(
+                            lora = selected_class(
                                 lora_name,
                                 child_module,
                                 self.multiplier,
@@ -717,7 +756,7 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
                                 **module_kwargs
                             )
                             loras.append(lora)
-                            if self.network_type.lower() == "lokr":
+                            if selected_class is LokrModule:
                                 try:
                                     lora_shape_dict[lora_name] = [list(lora.lokr_w1.weight.shape), list(lora.lokr_w2.weight.shape)]
                                 except:
@@ -823,6 +862,17 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
             assert lora.lora_name not in names, f"duplicated lora name: {lora.lora_name}"
             names.add(lora.lora_name)
 
+        if self.topk_lora is not None:
+            sparse = sum(isinstance(m, TopKLoRAModule) for m in self.unet_loras)
+            if not sparse:
+                raise ValueError("No TopKLoRA targets matched. Check target and layer exclusions.")
+            if self.network_type.lower() == "lokr" and sparse == len(self.unet_loras):
+                raise ValueError("No LoKr layers left in hybrid mode. Select standalone TopKLoRA or check exclusions.")
+            opt = self.topk_lora
+            print(f"[TopKLoRA] {sparse} projections, {len(self.unet_loras)-sparse} LoKr, "
+                  f"target={opt.target}, rank={opt.rank}, alpha={opt.resolved_alpha}, "
+                  f"k={self.topk_k}->{opt.k}, activation={opt.activation}, gradient={opt.gradient}")
+
         if self.nora_mode != "off":
             self._report_nora_modules()
 
@@ -863,6 +913,14 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
                 self.unet_conv_out = copy.deepcopy(unet_conv_out)
                 unet.conv_in = self.unet_conv_in
                 unet.conv_out = self.unet_conv_out
+
+    def set_topk_progress(self, step, total):
+        if self.topk_lora is None:
+            return
+        k = self.topk_lora.k_at(step, total)
+        if self.topk_k != k or step == 0:
+            print(f"[TopKLoRA] step {step}/{total}, active k={k}/{self.topk_lora.rank}")
+        self.topk_k = k
 
     def _report_nora_modules(self):
         all_modules = self.get_all_modules()

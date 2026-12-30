@@ -85,8 +85,22 @@ export interface MonitorInit extends MonitorSample {
  * Training configuration
  */
 
+export interface TopKLoRAConfig {
+  target: 'cross_v' | 'cross_kv' | 'cross_attention' | 'attention' | 'attn_mlp' | 'all_linear';
+  rank: number;
+  alpha?: number | null;
+  k_start: number;
+  k: number;
+  anneal_fraction: number;
+  activation: 'relu' | 'linear';
+  gradient: 'ste' | 'hard';
+  temperature: number;
+}
+
 export interface NetworkConfig {
   type: string;
+  topk_lora?: Partial<TopKLoRAConfig>;
+  all_layers?: boolean;
   use_dora?: boolean;
   nora?: 'off' | 'init' | 'continuous';
   linear: number;
@@ -99,6 +113,7 @@ export interface NetworkConfig {
   network_kwargs?: {
     ignore_if_contains?: string[];
     exclude_layer_groups?: string[];
+    full_if_contains?: string[];
   };
   transformer_only?: boolean;
 }
@@ -184,7 +199,31 @@ export interface ValidationConfig {
   validation_sigmas?: number[];
 }
 
+export interface AnimaLoopConfig {
+  enabled: boolean;
+  mode: 'layer' | 'range';
+  first_block: number;
+  last_block: number;
+  passes: number;
+  strength: number;
+  probability: number;
+  window: 'progress' | 'timestep';
+  start_percent: number;
+  end_percent: number;
+  ref_steps: number;
+  shift: number;
+  min_timestep: number;
+  max_timestep: number;
+  apply_to_samples: boolean;
+}
+
 export interface TrainConfig {
+  anima_loop?: AnimaLoopConfig;
+  merge_network_on_save?: boolean;
+  min_denoising_steps?: number;
+  max_denoising_steps?: number;
+  num_train_timesteps?: number;
+  first_timestep_chance?: number;
   short_and_long_captions?: boolean;
   short_and_long_captions_encoder_split?: boolean;
   batch_size: number;

@@ -638,7 +638,9 @@ def test_anima_transformer_quantizes_blocks_one_at_a_time(monkeypatch):
 
 
 def test_anima_prediction_uses_prepared_model_forward():
-    method = source_object(ANIMA, "AnimaModel", "get_noise_prediction", torch=torch)
+    method = source_object(
+        ANIMA, "AnimaModel", "get_noise_prediction", torch=torch, nullcontext=nullcontext
+    )
     prepared_forward = Mock(side_effect=lambda **kwargs: (kwargs["hidden_states"] * 2,))
     process = SimpleNamespace(
         trainable_model=SimpleNamespace(transformer=SimpleNamespace(device=torch.device("cpu"))),

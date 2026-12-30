@@ -20,6 +20,8 @@ import SimpleJob from './SimpleJob';
 import AdvancedConfigEditor from '@/components/AdvancedConfigEditor';
 import ErrorBoundary from '@/components/ErrorBoundary';
 import { apiClient } from '@/utils/api';
+import { animaLoopError } from '@/utils/animaLoop';
+import { topkError } from '@/utils/topkLora';
 
 const isDev = process.env.NODE_ENV === 'development';
 
@@ -150,6 +152,11 @@ export default function TrainingForm() {
 
   const saveJob = async () => {
     if (status === 'saving') return;
+    const error = jobConfig.config.process.map(proc => topkError(proc) || animaLoopError(proc)).find(Boolean);
+    if (error) {
+      alert(error);
+      return;
+    }
     setStatus('saving');
 
     apiClient
