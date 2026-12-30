@@ -122,6 +122,7 @@ export interface DatasetConfig {
   cache_text_embeddings?: boolean;
   random_triggers?: string[] | string;
   caption_format?: 'text' | 'moss_json';
+  mask_watermarks?: boolean;
   caption_length_weights?: {
     short: number;
     medium: number;

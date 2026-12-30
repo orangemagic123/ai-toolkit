@@ -435,7 +435,9 @@ class CaptionProcessingDTOMixin:
                         value = json.load(f)
                 except (OSError, ValueError) as exc:
                     raise ValueError(f'Unable to read MOSS caption JSON {source}: {exc}') from exc
-            self.structured_caption_source = parse_structured_caption(value, source)
+            self.structured_caption_source = parse_structured_caption(
+                value, source, mask_watermarks=self.dataset_config.mask_watermarks,
+            )
         return self.structured_caption_source
 
     # todo allow for loading from sd-scripts style dict
@@ -1311,7 +1313,11 @@ class ImageProcessingDTOMixin:
                 (int(img.size[0] * self.dataset_config.scale), int(img.size[1] * self.dataset_config.scale)),
                 Image.BICUBIC)
             min_img_size = min(img.size)
-            if self.dataset_config.random_crop:
+            if self.is_latent_cached and self._watermark_crop is not None:
+                # Raw pixels requested alongside a cached non-bucket random crop.
+                sw, sh, left, top, width, height = self._watermark_crop
+                img = TF.crop(img.resize((sw, sh), Image.BICUBIC), top, left, height, width)
+            elif self.dataset_config.random_crop:
                 if self.dataset_config.random_scale and min_img_size > self.dataset_config.resolution:
                     if min_img_size < self.dataset_config.resolution:
                         print_acc(
@@ -1323,7 +1329,11 @@ class ImageProcessingDTOMixin:
                     scale_width = int((img.width + 5) * scaler)
                     scale_height = int((img.height + 5) * scaler)
                     img = img.resize((scale_width, scale_height), Image.BICUBIC)
-                img = transforms.RandomCrop(self.dataset_config.resolution)(img)
+                size = self.dataset_config.resolution
+                top, left, height, width = transforms.RandomCrop.get_params(img, (size, size))
+                if self.watermark_boxes:
+                    self._watermark_crop = (img.width, img.height, left, top, width, height)
+                img = TF.crop(img, top, left, height, width)
             else:
                 img = transforms.CenterCrop(min_img_size)(img)
                 img = img.resize((self.dataset_config.resolution, self.dataset_config.resolution), Image.BICUBIC)
@@ -1867,7 +1877,14 @@ class AugmentationFileItemDTOMixin:
             open_cv_image = open_cv_image[:, :, ::-1].copy()
 
         # apply augmentations
-        transformed = self.aug_transform(image=open_cv_image)
+        # Let Albumentations transform the exclusion mask along with the image.
+        # This also handles spatial operations outside the control replay list.
+        if self.watermark_boxes:
+            mask = self._rasterize_watermarks(img.height, img.width)
+            transformed = self.aug_transform(image=open_cv_image, mask=mask.numpy())
+            self._augmented_watermark = torch.from_numpy(np.ascontiguousarray(transformed["mask"]))
+        else:
+            transformed = self.aug_transform(image=open_cv_image)
         augmented = transformed["image"]
 
         # save just the spatial transforms for controls and masks
@@ -1937,6 +1954,8 @@ class MaskFileItemDTOMixin:
         self.has_mask_image = False
         self.mask_path: Union[str, None] = None
         self.mask_tensor: Union[torch.Tensor, None] = None
+        self._watermark_crop = None
+        self._augmented_watermark = None
         self.use_alpha_as_mask: bool = False
         dataset_config: 'DatasetConfig' = kwargs.get('dataset_config', None)
         self.mask_min_value = dataset_config.mask_min_value
@@ -1955,6 +1974,46 @@ class MaskFileItemDTOMixin:
                     self.mask_path = os.path.join(mask_path, file_name_no_ext + ext)
                     self.has_mask_image = True
                     break
+
+    @property
+    def watermark_boxes(self: 'FileItemDTO'):
+        source = self.structured_caption_source
+        return source.watermark_boxes if source is not None else ()
+
+    def watermark_mask(self: 'FileItemDTO', height: int, width: int):
+        """Return excluded cells at loss resolution, including partial overlaps."""
+        if self._augmented_watermark is None:
+            return self._rasterize_watermarks(height, width)
+        mask = self._augmented_watermark[None, None].float()
+        return torch.nn.functional.adaptive_max_pool2d(mask, (height, width))[0, 0]
+
+    def _rasterize_watermarks(self: 'FileItemDTO', height: int, width: int):
+        scaled_w, scaled_h = self.scale_to_width, self.scale_to_height
+        if self.dataset_config.buckets:
+            left, top, crop_w, crop_h = self.crop_x, self.crop_y, self.crop_width, self.crop_height
+        elif self._watermark_crop is not None:
+            scaled_w, scaled_h, left, top, crop_w, crop_h = self._watermark_crop
+        else:
+            # torchvision CenterCrop rounds half-pixel offsets to the nearest even integer.
+            crop_w = crop_h = min(scaled_w, scaled_h)
+            left, top = round((scaled_w - crop_w) / 2), round((scaled_h - crop_h) / 2)
+
+        def interval(start, end, flip, scaled, offset, crop, cells):
+            # Flip before cropping, just as in load_and_process_image. Round outward
+            # so a small signature cannot disappear between latent sample points.
+            if flip:
+                start, end = 1000 - end, 1000 - start
+            first = math.floor((start * scaled - 1000 * offset) * cells / (1000 * crop))
+            last = math.ceil((end * scaled - 1000 * offset) * cells / (1000 * crop))
+            return max(0, first), min(cells, last)
+
+        mask = torch.zeros((height, width), dtype=torch.uint8)
+        for y0, x0, y1, x1 in self.watermark_boxes:
+            x0, x1 = interval(x0, x1, self.flip_x, scaled_w, left, crop_w, width)
+            y0, y1 = interval(y0, y1, self.flip_y, scaled_h, top, crop_h, height)
+            if x1 > x0 and y1 > y0:
+                mask[y0:y1, x0:x1] = 1
+        return mask
 
     def load_mask_image(self: 'FileItemDTO'):
         try:
@@ -2036,6 +2095,7 @@ class MaskFileItemDTOMixin:
 
     def cleanup_mask(self: 'FileItemDTO'):
         self.mask_tensor = None
+        self._augmented_watermark = None
 
 
 class UnconditionalFileItemDTOMixin:
@@ -2214,6 +2274,12 @@ class LatentCachingFileItemDTOMixin:
         if self.dataset_config.cache_tensors_to_disk:
             # tensor is stored in the cache file, invalidate caches made without it
             item["cache_tensors_to_disk"] = True
+        if getattr(self.dataset_config, "mask_watermarks", False) and not self.dataset_config.buckets:
+            # Legacy non-bucket caches omit resolution and the sampled crop geometry.
+            if self.watermark_boxes:
+                item["watermark_resolution"] = self.dataset_config.resolution
+                item["random_crop"] = self.dataset_config.random_crop
+                item["random_scale"] = self.dataset_config.random_scale
         if self.load_rgba:
             # the encoded alpha changes the latent; only added when on so caches
             # made before this existed stay valid for models that do not use it
@@ -2263,6 +2329,8 @@ class LatentCachingFileItemDTOMixin:
                 device='cpu'
             )
             self._encoded_latent = state_dict['latent']
+            if 'watermark_crop' in state_dict:
+                self._watermark_crop = tuple(state_dict['watermark_crop'].tolist())
             if self._encoded_latent.dtype == torch.uint8:
                 # pixel-space latents cached as uint8
                 self._encoded_latent = _latent_from_uint8(self._encoded_latent)
@@ -2420,6 +2488,8 @@ class LatentCachingMixin:
             if to_memory:
                 # load it into memory
                 state_dict = cached_state_dict
+                if 'watermark_crop' in state_dict:
+                    file_item._watermark_crop = tuple(state_dict['watermark_crop'].tolist())
                 cached_latent = state_dict['latent']
                 if cached_latent.dtype == torch.uint8:
                     # pixel-space latents cached as uint8
@@ -2517,6 +2587,8 @@ class LatentCachingMixin:
             # save_latent
             if to_disk:
                 # metadata
+                if file_item._watermark_crop is not None:
+                    state_dict['watermark_crop'] = torch.tensor(file_item._watermark_crop, dtype=torch.int32)
                 meta = get_meta_for_safetensors(file_item.get_latent_info_dict())
                 os.makedirs(os.path.dirname(latent_path), exist_ok=True)
                 save_file(state_dict, latent_path, metadata=meta)

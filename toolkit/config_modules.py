@@ -1023,6 +1023,9 @@ class DatasetConfig:
         self.caption_format: str = str(kwargs.get('caption_format', 'text')).lower()
         if self.caption_format not in ['text', 'moss_json']:
             raise ValueError('caption_format must be text or moss_json')
+        self.mask_watermarks: bool = self.caption_format == 'moss_json' and kwargs.get('mask_watermarks', False)
+        if not isinstance(self.mask_watermarks, bool):
+            raise ValueError('mask_watermarks must be a boolean')
         default_caption_ext = '.json' if self.caption_format == 'moss_json' else '.txt'
         self.caption_ext: str = kwargs.get('caption_ext', default_caption_ext)
         # if caption_ext doesnt start with a dot, add it

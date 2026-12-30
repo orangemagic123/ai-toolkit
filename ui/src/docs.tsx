@@ -249,6 +249,16 @@ const docs: { [key: string]: ConfigDoc } = {
       </>
     ),
   },
+  'datasets.mask_watermarks': {
+    title: 'Auto Mask Watermarks',
+    description: (
+      <>
+        For MOSS JSON, exclude all annotated watermark boxes from the image loss. Each <code>box_2d</code> uses
+        [top, left, bottom, right] on a 0–1000 scale. The mask follows flips and crops. An empty or missing
+        <code> watermark</code> array leaves the image unchanged. This option does not edit the source files.
+      </>
+    ),
+  },
   'datasets.caption_length_weights': {
     title: 'Natural Language Caption Length Weights',
     description: (

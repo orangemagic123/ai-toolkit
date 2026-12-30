@@ -610,6 +610,10 @@ class AiToolkitDataset(LatentCachingMixin, ControlCachingMixin, CLIPCachingMixin
             # Before flips, so flipped copies reuse the parsed captions.
             print_acc("  -  Validating MOSS caption JSON")
             self.load_structured_captions(source_items)
+            if dataset_config.mask_watermarks:
+                counts = [len(item.structured_caption_source.watermark_boxes) for item in source_items]
+                print_acc(f"  -  MOSS watermark masking: {sum(counts)} boxes in "
+                          f"{sum(bool(n) for n in counts)}/{len(counts)} samples")
 
         # handle x axis flips
         if dataset_config.flip_x:
