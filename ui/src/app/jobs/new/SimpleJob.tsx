@@ -29,6 +29,9 @@ import { isMac } from '@/helpers/basic';
 import CaptionSettings from './CaptionSettings';
 import LayerExclusions from './LayerExclusions';
 import AnimaLoop from './AnimaLoop';
+import TopKLoRA from './TopKLoRA';
+import { animaDepth } from '@/utils/animaLoop';
+import { topkTargetChange } from '@/utils/topkLora';
 import { captionSettingsErrors } from './captionConfig';
 
 const WARMUP_LR_SCHEDULERS = new Set(['constant_with_warmup', 'cosine_with_warmup']);
@@ -223,6 +226,8 @@ export default function SimpleJob({
   const noraMode = jobConfig.config.process[0].network?.nora ?? 'off';
 
   const { train, datasets, network } = jobConfig.config.process[0];
+  const supportsTopK = !!animaDepth(jobConfig.config.process[0].model?.arch);
+  const hybridTopK = networkType === 'lokr' && network?.topk_lora != null;
   const validationConfig = train.validation_config;
   const epochMode = train.train_duration_unit === 'epochs';
   const resolutions = Array.from(new Set(datasets.flatMap(ds => ds.resolution))).sort((a, b) => a - b);
@@ -620,8 +625,12 @@ export default function SimpleJob({
           <Card title="Target">
             <SelectInput
               label="Target Type"
-              value={networkType}
+              value={hybridTopK ? 'topk_hybrid' : networkType}
               onChange={value => {
+                if (supportsTopK && network) {
+                  setJobConfig(topkTargetChange(network, value), 'config.process[0].network');
+                  return;
+                }
                 setJobConfig(value, 'config.process[0].network.type');
                 // NoRA only applies to LoRA; the backend rejects it for other types
                 if (value !== 'lora' && noraMode !== 'off') {
@@ -631,19 +640,27 @@ export default function SimpleJob({
               options={[
                 { value: 'lora', label: 'LoRA' },
                 { value: 'lokr', label: 'LoKr' },
+                ...(supportsTopK
+                  ? [
+                      { value: 'topklora', label: 'TopKLoRA' },
+                      { value: 'topk_hybrid', label: 'LoKr + TopKLoRA' },
+                    ]
+                  : []),
               ]}
             />
-            <Checkbox
-              label="Use DoRA"
-              checked={useDora}
-              onChange={value => {
-                setJobConfig(value, 'config.process[0].network.use_dora');
-                if (isLegacyDora) {
-                  setJobConfig('lora', 'config.process[0].network.type');
-                }
-              }}
-              docKey="network.use_dora"
-            />
+            {networkType !== 'topklora' && (
+              <Checkbox
+                label={hybridTopK ? 'Use DoRA · LoKr' : 'Use DoRA'}
+                checked={useDora}
+                onChange={value => {
+                  setJobConfig(value, 'config.process[0].network.use_dora');
+                  if (isLegacyDora) {
+                    setJobConfig('lora', 'config.process[0].network.type');
+                  }
+                }}
+                docKey="network.use_dora"
+              />
+            )}
             {networkType == 'lokr' && (
               <SelectInput
                 label="LoKr Factor"
@@ -785,6 +802,12 @@ export default function SimpleJob({
             <p className="text-xs text-gray-400">0 = keep all step checkpoints.</p>
           </Card>
         </div>
+        {supportsTopK && (
+          <TopKLoRA
+            processConfig={jobConfig.config.process[0]}
+            onChange={value => setJobConfig(value, 'config.process[0].network.topk_lora')}
+          />
+        )}
         <div>
           <Card title="Training">
             <div className={trainingBarClass}>

@@ -9,6 +9,7 @@ import torchaudio
 
 from toolkit.audio.album_artwork import add_album_artwork
 from toolkit.nora import NoraMode, parse_nora_mode
+from toolkit.topk_lora import TopKConfig, from_network_config
 from toolkit.prompt_utils import PromptEmbeds
 from toolkit.style_character_balance import StyleCharacterBalanceConfig
 from torchao.quantization.quant_primitives import _DTYPE_TO_BIT_WIDTH
@@ -191,7 +192,7 @@ class LoRMConfig:
         })
 
 
-NetworkType = Literal['lora', 'dora', 'locon', 'lorm', 'lokr']
+NetworkType = Literal['lora', 'dora', 'locon', 'lorm', 'lokr', 'topklora']
 
 
 class NetworkConfig:
@@ -231,6 +232,12 @@ class NetworkConfig:
         self.conv_alpha: float = kwargs.get('conv_alpha', self.conv)
         self.dropout: Union[float, None] = kwargs.get('dropout', None)
         self.network_kwargs: dict = kwargs.get('network_kwargs') or {}
+        self.topk_lora: Optional[TopKConfig] = from_network_config(self.type, kwargs)
+        if self.type == "topklora":
+            self.rank = self.linear = self.topk_lora.rank
+            self.linear_alpha = self.topk_lora.resolved_alpha
+            self.linear_alpha_explicit = True
+            self.conv = self.conv_alpha = None
 
         # NoRA: normalize the LoRA down projection along the rank dim (toolkit/nora.py).
         # network_kwargs are splatted into the network, which would silently ignore it.

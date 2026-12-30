@@ -69,6 +69,13 @@ export const handleModelArchChange = (
   setJobConfig(newArchName, 'config.process[0].model.arch');
   if (animaDepth(currentArchName) && !animaDepth(newArchName)) {
     setJobConfig(undefined, 'config.process[0].train.anima_loop');
+    const network = jobConfig.config.process[0].network;
+    if (network?.type === 'topklora' || network?.topk_lora != null) {
+      const next = { ...network };
+      if (next.type === 'topklora') next.type = 'lora';
+      delete next.topk_lora;
+      setJobConfig(next, 'config.process[0].network');
+    }
   }
 
   // update datasets

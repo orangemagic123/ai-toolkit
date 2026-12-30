@@ -11,6 +11,7 @@ import weakref
 from tqdm import tqdm
 
 from toolkit.config_modules import NetworkConfig
+from toolkit.topk_lora import check_adapter, manifest_json, pack_adapter, unpack_adapter
 from toolkit.lorm import extract_conv, extract_linear, count_parameters
 from toolkit.metadata import add_model_hash_to_meta
 from toolkit.nora import NORA_LOAD_TOLERANCE, column_norm_deviation, normalize_down_weight
@@ -583,6 +584,8 @@ class ToolkitNetworkMixin:
                 print(f"{action} {kind} LoRA: {settings}")
 
     def get_keymap(self: Network, force_weight_mapping=False):
+        if getattr(self, "topk_lora", None) is not None:
+            return None
         use_weight_mapping = False
 
         if self.is_ssd:
@@ -651,11 +654,12 @@ class ToolkitNetworkMixin:
         state_dict = self.state_dict()
         save_dict = OrderedDict()
         peft_lora = self.peft_format and self.network_type.lower() != "lokr"
+        topk = getattr(self, "topk_lora", None) is not None
 
         # continuous NoRA trains a raw A behind a normalization. Export Norm(A) so the
         # file is an ordinary LoRA for every loader; the raw A stays in the training state.
         for module in self.get_all_modules():
-            if peft_lora and getattr(module, "scale", None) == 1:
+            if peft_lora and not topk and getattr(module, "scale", None) == 1:
                 # Missing alpha is the original PEFT representation of unit scale.
                 state_dict.pop(f"{module.lora_name}.alpha", None)
             if getattr(module, 'nora_mode', 'off') == 'continuous':
@@ -668,7 +672,7 @@ class ToolkitNetworkMixin:
             v = state_dict[key]
             # Alpha is scalar metadata. Rounding it to bf16 can change the
             # effective scale on resume even with the exact training parameters.
-            save_dtype = torch.float32 if peft_lora and key.endswith(".alpha") else dtype
+            save_dtype = torch.float32 if (peft_lora or topk) and key.endswith(".alpha") else dtype
             v = v.detach().clone().to("cpu").to(save_dtype)
             save_key = save_keymap[key] if key in save_keymap else key
             save_dict[save_key] = v
@@ -708,7 +712,7 @@ class ToolkitNetworkMixin:
         
         if self.base_model_ref is not None:
             save_dict = self.base_model_ref().convert_lora_weights_before_save(save_dict)
-        return save_dict
+        return pack_adapter(self, save_dict) if topk else save_dict
 
     def save_weights(
             self: Network,
@@ -723,6 +727,8 @@ class ToolkitNetworkMixin:
 
         if metadata is None:
             metadata = OrderedDict()
+        if getattr(self, "topk_lora", None) is not None:
+            metadata = dict(metadata, aitk_topklora=manifest_json(save_dict))
         metadata = add_model_hash_to_meta(save_dict, metadata)
         # let the model handle the saving
         
@@ -757,6 +763,8 @@ class ToolkitNetworkMixin:
             # probably a state dict
             weights_sd = file
         
+        weights_sd, topk_info = unpack_adapter(weights_sd)
+        check_adapter(self, topk_info)
         base_model = self.base_model_ref() if self.base_model_ref is not None else None
         if base_model is not None:
             weights_sd = base_model.convert_lora_weights_before_load(weights_sd)
@@ -838,8 +846,14 @@ class ToolkitNetworkMixin:
                         source_rank = rank
                     load_sd[key] = load_sd[key].float().reshape(()) * (rank / source_rank)
 
-        # extract extra items from state dict
+        # A sparse routing basis cannot be padded/truncated like a dense LoRA.
         current_state_dict = self.state_dict()
+        if topk_info is not None:
+            bad = [key for key, t in current_state_dict.items()
+                   if key not in load_sd or load_sd[key].shape != t.shape]
+            bad.extend(key for key in load_sd if key not in current_state_dict and key.startswith("transformer$$"))
+            if bad:
+                raise ValueError(f"TopKLoRA target modules or tensor shapes differ: {bad[:4]}")
         extra_dict = OrderedDict()
         to_delete = []
         for key in list(load_sd.keys()):
@@ -896,6 +910,8 @@ class ToolkitNetworkMixin:
             return self.load_weights(file, force_weight_mapping=True)
 
         self.load_state_dict(load_sd, False)
+        if topk_info is not None:
+            self.topk_k = topk_info["k"]
         if self.peft_format:
             self._log_lora_scales("Loaded")
         self._warn_on_unnormalized_nora_load(load_sd)
@@ -1025,6 +1041,8 @@ class ToolkitNetworkMixin:
             module.reset_weights()
 
     def merge_in(self, merge_weight=1.0):
+        if getattr(self, "topk_lora", None) is not None:
+            raise ValueError("TopKLoRA is input-dependent and cannot be merged")
         if getattr(self, 'use_dora', self.network_type.lower() == 'dora'):
             return
         self.is_merged_in = True
