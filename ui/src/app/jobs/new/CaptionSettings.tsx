@@ -1,7 +1,7 @@
 'use client';
 
 import type { DatasetConfig, TrainConfig } from '@/types';
-import { NumberInput, SelectInput, TextInput } from '@/components/formInputs';
+import { Checkbox, NumberInput, SelectInput, TextInput } from '@/components/formInputs';
 import {
   captionContentMode,
   captionLengthWeights,
@@ -55,6 +55,16 @@ export default function CaptionSettings({ dataset, train, onChange }: Props) {
           <h3 className="font-semibold">MOSS JSON captions</h3>
           <p className="mt-1">Place matching files together, for example image.png and image.json.</p>
           <p className="mt-1">Reads caption.short / medium / long, tags, and keep_tags. Protected tags stay first.</p>
+          <Checkbox
+            className="mt-3"
+            label="Auto Mask Watermarks"
+            checked={dataset.mask_watermarks ?? false}
+            onChange={value => onChange({ ...dataset, mask_watermarks: value })}
+            docKey="datasets.mask_watermarks"
+          />
+          <p className="mt-1 text-xs">
+            Exclude <code>watermark[].box_2d</code> regions from training loss. Images without boxes train normally.
+          </p>
         </div>
       ) : (
         <TextInput

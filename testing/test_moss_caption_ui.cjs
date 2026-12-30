@@ -43,6 +43,8 @@ const legacy = migrate({ folder_path: 'C:/images', caption_mode: 'mixed' });
 assert.deepEqual(legacy.mixed_weights, { tags: 40, nl: 30, tags_nl: 20, nl_tags: 10 });
 assert.deepEqual(legacy.caption_length_weights, { short: 1, medium: 1, long: 1 });
 assert.equal(tagsOnly.caption_ext, 'json');
+assert.equal(tagsOnly.mask_watermarks, false);
+assert.equal(defaultDatasetConfig.mask_watermarks, false);
 
 // Exercise the real form handlers, so a displayed option must update the
 // dataset config consumed by training (rather than only render a label).
@@ -63,7 +65,7 @@ const loadModule = (relative, dependencies = {}) => {
   return exports;
 };
 const captionConfig = loadModule('../ui/src/app/jobs/new/captionConfig.ts');
-const fields = { SelectInput: 'select-field', NumberInput: 'number-field', TextInput: 'text-field' };
+const fields = { SelectInput: 'select-field', NumberInput: 'number-field', TextInput: 'text-field', Checkbox: 'switch' };
 const CaptionSettings = loadModule('../ui/src/app/jobs/new/CaptionSettings.tsx', {
   './captionConfig': captionConfig,
   '@/components/formInputs': fields,
@@ -81,7 +83,12 @@ const control = label => {
   assert.ok(field, `Missing GUI field: ${label}`);
   return field.props;
 };
+const maskLabel = 'Auto Mask Watermarks';
+assert.ok(!elements(render()).some(node => node.props?.label === maskLabel));
 control('Caption Format').onChange('moss_json');
+assert.equal(control(maskLabel).checked, false);
+control(maskLabel).onChange(true);
+assert.equal(control(maskLabel).checked, true);
 assert.equal(formDataset.caption_ext, 'json');
 assert.equal(control('Caption Mode').options.some(option => option.value === 'tags_only'), true);
 control('Dataset Trigger Word').onChange('my_character');
@@ -98,6 +105,7 @@ control('Tags + Natural Language Weight').onChange(25);
 control('Natural Language + Tags Weight').onChange(25);
 const savedForm = migrate(formDataset);
 assert.equal(savedForm.caption_format, 'moss_json');
+assert.equal(savedForm.mask_watermarks, true);
 assert.equal(savedForm.trigger_word, 'my_character');
 assert.deepEqual(savedForm.caption_length_weights, { short: 10, medium: 20, long: 70 });
 assert.deepEqual(savedForm.mixed_weights, { tags: 25, nl: 25, tags_nl: 25, nl_tags: 25 });
@@ -133,7 +141,10 @@ for (const ext of ['json', '.json', 'JSON']) {
 assert.equal(captionConfig.setCaptionFormat({ ...formDataset, caption_ext: 'caption' }, 'text').caption_ext, 'caption');
 const rawJsonText = { ...clone(defaultDatasetConfig), caption_ext: 'json' };
 assert.equal(captionConfig.setCaptionFormat(rawJsonText, 'text').caption_ext, 'json', 'text + raw JSON stays as is');
+control(maskLabel).onChange(false);
+assert.equal(migrate(formDataset).mask_watermarks, false);
 control('Caption Format').onChange('text');
+assert.ok(!elements(render()).some(node => node.props?.label === maskLabel));
 assert.equal(formDataset.caption_ext, 'txt');
 console.log('MOSS JSON UI config: defaults, partial weights, and save/load round trips passed.');
 console.log('MOSS JSON GUI: format, content modes, weights, trigger, and validation handlers passed.');

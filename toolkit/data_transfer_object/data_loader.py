@@ -551,6 +551,22 @@ class DataLoaderBatchDTO:
             print(e)
             raise e
 
+    def get_watermark_loss_mask(self, latents: torch.Tensor):
+        """Keep these exclusions separate from focus masks, inpainting inputs and prior targets."""
+        if not any(item.watermark_boxes for item in self.file_items):
+            return None
+        height, width = latents.shape[-2:]
+        keep = torch.ones((len(self.file_items), 1, height, width), dtype=torch.float32)
+        for index, item in enumerate(self.file_items):
+            if item.watermark_boxes:
+                keep[index, 0].masked_fill_(item.watermark_mask(height, width).bool(), 0)
+        # Preserve the weight of each image independently. A fully covered crop contributes zero.
+        keep /= keep.mean(dim=(-2, -1), keepdim=True).clamp_min(1e-8)
+        if latents.shape[0] == 2 * len(self.file_items):
+            # Legacy short/long captions and refiner training duplicate the entire batch.
+            keep = keep.repeat(2, 1, 1, 1)
+        return keep.to(device=latents.device, dtype=latents.dtype)
+
     def get_is_reg_list(self):
         return [x.is_reg for x in self.file_items]
 

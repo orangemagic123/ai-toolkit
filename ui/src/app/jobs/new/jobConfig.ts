@@ -17,6 +17,7 @@ export const defaultDatasetConfig: DatasetConfig = {
   default_caption: '',
   caption_ext: 'txt',
   caption_format: 'text',
+  mask_watermarks: false,
   trigger_word: null,
   caption_length_weights: { short: 1, medium: 1, long: 1 },
   caption_dropout_rate: 0.05,
@@ -215,6 +216,7 @@ export const migrateJobConfig = (jobConfig: JobConfig): JobConfig => {
   for (const dataset of processConfig.datasets ?? []) {
     if (!Array.isArray(dataset.resolution)) dataset.resolution = [dataset.resolution ?? 512];
     dataset.caption_format ??= 'text';
+    dataset.mask_watermarks ??= false;
     dataset.caption_ext ??= dataset.caption_format === 'moss_json' ? 'json' : 'txt';
     const lengthWeights = dataset.caption_length_weights;
     dataset.caption_length_weights = lengthWeights

@@ -86,6 +86,7 @@ class StructuredCaption:
     keep_tags: Tuple[str, ...]
     tags: Tuple[str, ...]
     captions: Dict[str, str]
+    watermark_boxes: Tuple[Tuple[float, float, float, float], ...] = ()
 
     def _variants(self, mode, mixed_weights):
         if mode != 'mixed' or not self.tags:
@@ -129,7 +130,25 @@ class StructuredCaption:
                         yield self._selection(variant, length)
 
 
-def parse_structured_caption(value, source='caption JSON') -> StructuredCaption:
+def _watermark_boxes(entries, source):
+    if not isinstance(entries, list):
+        raise ValueError(f'{source}: watermark must be an array')
+    for index, entry in enumerate(entries):
+        box = entry.get('box_2d') if isinstance(entry, dict) else None
+        if not (
+            isinstance(box, list) and len(box) == 4
+            and all(type(coord) in (int, float) for coord in box)
+            and 0 <= box[0] < box[2] <= 1000
+            and 0 <= box[1] < box[3] <= 1000
+        ):
+            raise ValueError(
+                f'{source}: watermark[{index}].box_2d must be [y_min, x_min, y_max, x_max] '
+                'with positive area and coordinates in 0..1000'
+            )
+        yield tuple(box)
+
+
+def parse_structured_caption(value, source='caption JSON', *, mask_watermarks=False) -> StructuredCaption:
     """Parse annotation JSON explicitly; unrelated raw JSON prompts stay untouched."""
     if not isinstance(value, dict) or not isinstance(value.get('caption'), dict):
         raise ValueError(f'{source}: expected a caption object with short, medium, long')
@@ -151,7 +170,8 @@ def parse_structured_caption(value, source='caption JSON') -> StructuredCaption:
 
     keep_tags = read_tags('keep_tags')
     tags = tuple(tag for tag in read_tags('tags') if tag not in keep_tags)
-    return StructuredCaption(keep_tags, tags, captions)
+    boxes = tuple(_watermark_boxes(value.get('watermark', []), source)) if mask_watermarks else ()
+    return StructuredCaption(keep_tags, tags, captions, boxes)
 
 
 def select_mixed_caption_selection(

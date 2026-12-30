@@ -957,6 +957,10 @@ class SDTrainer(BaseSDTrainProcess):
                 loss = torch.nn.functional.l1_loss(pred.float(), target.float(), reduction="none")
             elif self.train_config.loss_type == "wavelet":
                 loss = wavelet_loss(pred, batch.latents, noise)
+                if torch.is_tensor(mask_multiplier) and mask_multiplier.shape[-2:] != (1, 1):
+                    # Each Haar coefficient uses a 2x2 patch. Exclude the whole patch
+                    # when any of its latent cells is masked, across all four bands.
+                    mask_multiplier = -F.max_pool2d(-mask_multiplier[:, :1], 2, ceil_mode=True)
             elif self.train_config.loss_type == "band":
                 # per-sample frequency-weighted MSE: bands the noise has buried at this t drop out
                 loss = band_loss(pred, target, batch.latents, noise, timesteps, self.sd.is_flow_matching, self.sd.noise_scheduler)
@@ -1010,7 +1014,8 @@ class SDTrainer(BaseSDTrainProcess):
             loss = loss + (torch.nn.functional.mse_loss(pred.float(), prior_pred.float(), reduction="none") * -1.0)
 
         if self.train_config.train_turbo:
-            mask_multiplier = mask_multiplier[:, 3:, :, :]
+            # A spatial mask broadcasts over the decoded image channels.
+            mask_multiplier = mask_multiplier[:, :1, :, :]
             # resize to the size of the loss
             mask_multiplier = torch.nn.functional.interpolate(mask_multiplier, size=(pred.shape[2], pred.shape[3]), mode='nearest')
 
@@ -1262,6 +1267,8 @@ class SDTrainer(BaseSDTrainProcess):
             v_target.float(),
             reduction='none'
         )
+        if kwargs.get('mask_multiplier') is not None:
+            loss = loss * kwargs['mask_multiplier']
 
         with torch.no_grad():
             pure_loss = loss.mean().detach()
@@ -1601,7 +1608,11 @@ class SDTrainer(BaseSDTrainProcess):
                     mask_multiplier = mask_multiplier.expand(-1, noisy_latents.shape[1], -1, -1)
                     mask_multiplier = mask_multiplier.to(self.device_torch, dtype=dtype).detach()
                     # make avg 1.0
-                    mask_multiplier = mask_multiplier / mask_multiplier.mean()
+                    mask_multiplier = mask_multiplier / mask_multiplier.mean().clamp_min(1e-6)
+
+            watermark_mask = batch.get_watermark_loss_mask(noisy_latents)
+            if watermark_mask is not None:
+                mask_multiplier = mask_multiplier * watermark_mask
 
         def get_adapter_multiplier():
             if self.adapter and isinstance(self.adapter, T2IAdapter):
@@ -2253,6 +2264,7 @@ class SDTrainer(BaseSDTrainProcess):
                     
                 elif self.train_config.loss_type == 'mean_flow':
                     loss = self.get_mean_flow_loss(
+                        mask_multiplier=mask_multiplier if watermark_mask is not None else None,
                         noisy_latents=noisy_latents,
                         conditional_embeds=conditional_embeds,
                         match_adapter_assist=match_adapter_assist,

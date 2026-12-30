@@ -83,6 +83,31 @@ GET_SINGLE_ITEM = load_single_item_method()
 
 
 class MossJsonCaptionTest(unittest.TestCase):
+    def test_watermark_metadata_is_opt_in_and_independent_of_prompt(self):
+        self.assertFalse(DATASET_CONFIG(caption_format='moss_json').mask_watermarks)
+        self.assertFalse(DATASET_CONFIG(caption_format='text', mask_watermarks=True).mask_watermarks)
+        with self.assertRaisesRegex(ValueError, 'mask_watermarks'):
+            DATASET_CONFIG(caption_format='moss_json', mask_watermarks='false')
+        value = annotation()
+        self.assertEqual(parse_structured_caption(value).watermark_boxes, ())
+        item = JsonItem('example.png', mask_watermarks=True, caption_dropout_rate=1)
+        item.load_caption({item.path: value})
+        self.assertEqual(item.caption, '')
+        self.assertEqual(item.structured_caption_source.watermark_boxes, ((0, 0, 10, 10),))
+        for empty in ({}, {'watermark': []}):
+            parsed = parse_structured_caption({'caption': value['caption'], **empty}, mask_watermarks=True)
+            self.assertEqual(parsed.watermark_boxes, ())
+
+    def test_invalid_watermark_reports_file_and_index_only_when_enabled(self):
+        for box in (None, [1, 2, 3], [2, 0, 2, 1], [0, 3, 2, 1], [-1, 0, 1, 2],
+                    [0, 0, 1001, 10], [0, 0, True, 10], [0, 0, '4', 10], [0, 0, float('nan'), 2]):
+            value = annotation()
+            value['watermark'].append({'box_2d': box})
+            with self.subTest(box=box):
+                self.assertEqual(parse_structured_caption(value).watermark_boxes, ())
+                with self.assertRaisesRegex(ValueError, r'bad.json: watermark\[1\].box_2d'):
+                    parse_structured_caption(value, 'bad.json', mask_watermarks=True)
+
     def test_defaults_and_partial_length_weights(self):
         config = DATASET_CONFIG(caption_format='moss_json')
         self.assertEqual(config.caption_ext, '.json')
