@@ -2,7 +2,7 @@
 
 import Card from '@/components/Card';
 import type { AnimaOptimizationConfig, ProcessConfig } from '@/types';
-import { animaDepth } from '@/utils/animaLoop';
+import { animaDepth, animaLoopError, defaultAnimaLoop, extraLoopCalls } from '@/utils/animaLoop';
 import { defaultAnimaOptimizations, animaOptimizationError } from '@/utils/animaOptimizations';
 
 type Props = {
@@ -32,12 +32,15 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
   const lokrDora = lokr && !!net?.use_dora && !net?.topk_lora;
   const regularLora = net?.type?.toLowerCase() === 'lora' && !net.use_dora && !net.topk_lora &&
     (net.linear ?? 4) <= 256 && net.nora !== 'continuous';
-  const rsUnsupported = animaDepth(model.arch) !== 28 || proc.train.anima_loop?.enabled ||
+  const loop = { ...defaultAnimaLoop, ...proc.train.anima_loop };
+  const extra = extraLoopCalls(loop);
+  const rsUnsupported = animaDepth(model.arch) !== 28 ||
     !(regularLora || lokrDora) || proc.train.train_text_encoder || proc.train.train_unet === false ||
     (proc.train.dtype && !['bf16', 'bfloat16'].includes(proc.train.dtype));
   const replayCompile = model.compile && model.block_compile && cfg.dynamic_sequence &&
     model.compile_dynamic !== false && (model.compile_mode ?? 'default') === 'default';
-  const allRS = cfg.rs_memory && cfg.rs_replay && cfg.rs_lora && cfg.rs_norm;
+  const selectedRS = [cfg.rs_memory, cfg.rs_memory && cfg.rs_replay, cfg.rs_lora, cfg.rs_norm].filter(Boolean).length;
+  const allRS = selectedRS === 4;
   return (
     <Card title="Anima · 학습 가속" toggled={cfg.enabled} onToggle={enabled => update({ enabled })}>
       <div className="grid gap-3 py-2 text-sm text-gray-200 md:grid-cols-2">
@@ -71,6 +74,20 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
           <legend className="pr-3 text-sm font-medium">
             RS 가속 · Anima Base{lokrDora ? ' · LoKr + DoRA' : regularLora ? ' · LoRA' : ''}
           </legend>
+          {loop.enabled && !rsUnsupported && !animaLoopError(proc) && (
+            <div
+              className="rounded-md border border-blue-800/60 bg-blue-950/30 px-3 py-2 text-xs leading-5 text-blue-200"
+              aria-live="polite"
+            >
+              <p className="flex flex-wrap items-center justify-between gap-x-2 font-medium">
+                <span>{extra ? `Anima Loop 적용 시 블록 호출 28 → ${28 + extra}회` : 'Anima Loop · 현재 설정에서는 반복 없음'}</span>
+                <span className="tabular-nums">{`RS ${selectedRS}/4 선택`}</span>
+              </p>
+              {extra > 0 && (
+                <p>자동 조절을 켜면 한 장만 반복해도 배치 전체의 메모리를 계산합니다. 재사용 대상으로 선택된 호출은 셀프 어텐션 결과를 따로 보관합니다.</p>
+              )}
+            </div>
+          )}
           {!rsUnsupported && (
             <button
               type="button" name="rs_all"
@@ -126,7 +143,7 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
             {lokr && !net?.use_dora && !net?.topk_lora && ' Target에서 Use DoRA를 켜세요.'}
           </p>
           {(cfg.rs_lora || cfg.rs_memory || cfg.rs_norm) && rsUnsupported && (
-            <p className="text-xs text-amber-300">현재 모델, 어댑터 또는 Anima Loop 설정에서는 RS 가속을 건너뜁니다.</p>
+            <p className="text-xs text-amber-300">현재 모델, 어댑터 또는 학습 설정에서는 RS 가속을 건너뜁니다.</p>
           )}
         </fieldset>
         {(animaDepth(model.arch) === 28 || cfg.fold_mode !== 'off') && (
@@ -146,8 +163,8 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
                     onChange={e => update({ fold_mode: e.target.value as AnimaOptimizationConfig['fold_mode'] })}
                   >
                     <option value="off">끄기 · 전체 토큰</option>
-                    <option value="fold">Fold · 이웃 토큰 평균</option>
-                    <option value="route">Route · 무작위 토큰 선택</option>
+                    <option value="fold" disabled={loop.enabled}>Fold · 이웃 토큰 평균</option>
+                    <option value="route" disabled={loop.enabled}>Route · 무작위 토큰 선택</option>
                   </select>
                 </label>
                 {cfg.fold_mode !== 'off' && (
@@ -160,7 +177,9 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
               </div>
               {cfg.fold_mode === 'off' ? (
                 <p className="self-center text-xs leading-5 text-gray-400">
-                  Anima Base의 중간 블록에서만 이미지 토큰 수를 줄입니다. 샘플 생성과 검증에는 전체 토큰을 사용합니다.
+                  {loop.enabled
+                    ? 'Anima Loop를 사용하는 동안에는 전체 토큰으로 학습합니다. Fold와 Route를 사용하려면 루프를 꺼 주세요.'
+                    : 'Anima Base의 중간 블록에서만 이미지 토큰 수를 줄입니다. 샘플 생성과 검증에는 전체 토큰을 사용합니다.'}
                 </p>
               ) : (
                 <div className="min-w-0 space-y-2">

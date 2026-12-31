@@ -19,6 +19,8 @@ export const defaultAnimaLoop: AnimaLoopConfig = {
 };
 
 export const animaDepth = (arch?: string) => (arch === 'anima' ? 28 : arch === 'anima:2.9b' ? 40 : 0);
+export const extraLoopCalls = (cfg: AnimaLoopConfig) =>
+  cfg.enabled && cfg.strength > 0 && cfg.probability > 0 ? (cfg.last_block - cfg.first_block + 1) * (cfg.passes - 1) : 0;
 export const stepIndex = (p: number, steps: number) => Math.ceil(p * steps - 1e-7);
 
 function boundary(percent: number, cfg: AnimaLoopConfig) {

@@ -66,6 +66,9 @@ const loadModule = (relative, dependencies = {}) => {
 };
 const captionConfig = loadModule('../ui/src/app/jobs/new/captionConfig.ts');
 const animaLoop = loadModule('../ui/src/utils/animaLoop.ts');
+const AnimaLoop = loadModule('../ui/src/app/jobs/new/AnimaLoop.tsx', {
+  '@/components/Card': 'section', '@/utils/animaLoop': animaLoop,
+}).default;
 const acceleration = loadModule('../ui/src/utils/animaOptimizations.ts', { './animaLoop': animaLoop });
 const AnimaOptimizations = loadModule('../ui/src/app/jobs/new/AnimaOptimizations.tsx', {
   '@/components/Card': 'section',
@@ -194,9 +197,48 @@ rsProc.model = originalModel;
 rsProc.network.topk_lora = { rank: 4 };
 assert.equal(skipWarning(), true);
 delete rsProc.network.topk_lora;
-rsProc.train.anima_loop = { enabled: true };
+const loopForm = () => AnimaLoop({
+  processConfig: rsProc, onChange: cfg => { rsProc.train.anima_loop = clone(cfg); },
+});
+const foldOption = mode => rsFields().find(n => n.type === 'option' && n.props.value === mode)?.props;
+const noLoop = clone(rsProc);
+loopForm().props.onToggle(true);
+assert.equal(skipWarning(), false);
+assert.ok(rsText('28 → 36회'));
+assert.ok(rsText('RS 4/4 선택'));
+assert.equal(foldOption('fold').disabled, true);
+assert.equal(foldOption('route').disabled, true);
+assert.equal(acceleration.animaOptimizationError(rsProc), null);
+elements(loopForm()).find(n => n.type === 'button' && n.props.children === 'C 혼합 · 50%').props.onClick();
+assert.equal(rsProc.train.anima_loop.probability, .5);
+assert.deepEqual(rsProc.train.anima_optimizations, noLoop.train.anima_optimizations);
+Object.assign(rsProc.train.anima_loop, { mode: 'range', first_block: 0, last_block: 3, passes: 4 });
+assert.ok(rsText('28 → 40회'));
+const withLoop = clone(rsProc);
+rsAll().onClick();
+assert.ok(rsText('RS 0/4 선택'));
+assert.equal(rsAll().children, 'RS 4종 켜기');
+rsAll().onClick();
+assert.deepEqual(clone(migrateJobConfig(clone(savedJob)).config.process[0]), withLoop);
+assert.equal(rsInput('rs_reserve_mib').value, 3072);
+rsProc.train.anima_loop.probability = 0;
+assert.ok(rsText('현재 설정에서는 반복 없음'));
+rsProc.train.anima_loop = { enabled: true }; // old minimal YAML uses the same defaults
+rsProc.network = clone(restored.network);
+assert.ok(rsText('28 → 36회'));
+assert.equal(skipWarning(), false);
+assert.ok(rsAll());
+rsProc.network = clone(noLoop.network);
+rsProc.network.topk_lora = { rank: 4 };
 assert.equal(skipWarning(), true);
+assert.equal(rsAll(), undefined);
+delete rsProc.network.topk_lora;
+loopForm().props.onToggle(false);
+assert.equal(foldOption('fold').disabled, false);
+assert.ok(!rsText('28 → 36회'));
 delete rsProc.train.anima_loop;
+assert.deepEqual(clone(rsProc), noLoop);
+console.log('Anima Loop + RS UI: LoRA, LoKr + DoRA, presets, call count, toggles and round-trip passed');
 rsProc.network.type = 'lora';
 assert.equal(skipWarning(), true, 'LoRA + DoRA retains the original path');
 rsProc.network = clone(restored.network);
