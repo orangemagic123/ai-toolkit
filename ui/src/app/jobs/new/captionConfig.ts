@@ -76,9 +76,10 @@ export function captionSettingsErrors(dataset: DatasetConfig, train: TrainConfig
   if (!validWeights(captionLengthWeights(dataset))) {
     errors.push('Caption length weights must be finite, nonnegative, and include at least one positive weight.');
   }
-  const cached = train.cache_text_embeddings || dataset.cache_text_embeddings;
+  const variants = train.anima_optimizations?.enabled && train.anima_optimizations.cache_conditioning;
+  const cached = variants || train.cache_text_embeddings || dataset.cache_text_embeddings;
   if (
-    cached &&
+    cached && !variants &&
     ((dataset.shuffle_caption ?? dataset.shuffle_tokens ?? false) ||
       (dataset.token_dropout_rate ?? 0) > 0 ||
       (dataset.random_triggers?.length ?? 0) > 0)

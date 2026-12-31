@@ -371,8 +371,6 @@ class LokrModule(ToolkitModuleMixin, nn.Module):
         O(out_dim * in_dim)."""
         if isinstance(x, QTensor) or isinstance(x, QBytesTensor):
             x = x.dequantize()
-        orig_dtype = x.dtype
-
         if getattr(self.org_module[0], "is_ostris_quantized", False):
             # org_forward here does raw CUDA stream/event orchestration and
             # in-place buffer swapping (manager_modules.py _mm_forward) to
@@ -382,6 +380,10 @@ class LokrModule(ToolkitModuleMixin, nn.Module):
         else:
             base_out = self.org_forward(x)
 
+        return self.add_to_base(x, base_out)
+
+    def add_to_base(self, x, base_out):
+        """Factorized Linear residual, also usable after a fused base GEMM."""
         A, w2a, w2b = self._get_delta_factors()
         # match the base path's compute dtype (usually bf16) rather than
         # upcasting the (much larger) activation tensor to the fp32 master
@@ -420,9 +422,28 @@ class LokrModule(ToolkitModuleMixin, nn.Module):
         multiplier = torch.mean(self.network_ref().torch_multiplier).to(compute_dtype)
         delta = delta * multiplier
 
-        return (base_out + delta).to(orig_dtype)
+        return (base_out + delta).to(x.dtype)
+
+    def _anima_dora_linear(self, x):
+        """Full LoKr + DoRA for frozen dense, bias-free Linears.
+
+        Keep the rounding points of the ordinary forward. The broadcast product
+        exposes the Kronecker factors to Inductor and avoids an extra scale pass
+        (full LoKr always has unit scale). The norm is a detached FP32 reduction.
+        """
+        base = self.org_module[0].weight
+        multiplier = self.network_ref().torch_multiplier.mean()
+        delta = (self.lokr_w1[:, None, :, None] * self.lokr_w2[None, :, None, :]).reshape_as(base)
+        adapted = base.detach() + delta.to(base.dtype) * multiplier
+        norm = torch.linalg.vector_norm(adapted.detach(), dim=1, keepdim=True, dtype=self.dora_scale.dtype)
+        gain = self.dora_scale / norm.clamp_min(torch.finfo(self.dora_scale.dtype).eps)
+        gain = 1 + multiplier * (gain - 1)
+        weight = (adapted.to(gain.dtype) * gain).to(base.dtype)
+        return F.linear(x.to(base.dtype), weight).to(x.dtype)
 
     def _call_forward(self, x):
+        if getattr(self, "_anima_full_dora", False) and torch.is_grad_enabled():
+            return self._anima_dora_linear(x)
         if self._fast_linear and not self.weight_decompose:
             return self._call_forward_fast_linear(x)
 

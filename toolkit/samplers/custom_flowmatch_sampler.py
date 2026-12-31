@@ -56,7 +56,46 @@ class CustomFlowMatchEulerDiscreteScheduler(FlowMatchEulerDiscreteScheduler):
             self.linear_timesteps_weights2 = hbsmntw_weighing
             pass
 
+    def gather_training_timesteps(self, indices):
+        """Retain the sampled indices for this training batch only.
+
+        Looking the values up again via nonzero().item() synchronizes CUDA once
+        per example. Reuse is safe only for the original, unmodified tensors.
+        """
+        schedule = self.timesteps
+        sampled = schedule[indices]
+        self._training_lookup = None
+        if not (schedule.is_inference() or sampled.is_inference() or indices.is_inference()):
+            self._training_lookup = (schedule, schedule._version, sampled, sampled._version,
+                                     indices, indices._version)
+        return sampled
+
+    def _training_indices(self, timesteps):
+        saved = getattr(self, "_training_lookup", None)
+        if saved is not None:
+            schedule, version, sampled, sample_version, indices, index_version = saved
+            if (self.timesteps is schedule and timesteps is sampled and schedule._version == version
+                    and sampled._version == sample_version and indices._version == index_version):
+                return indices
+        return None
+
     def get_weights_for_timesteps(self, timesteps: torch.Tensor, v2=False, timestep_type="linear", x0_pred=False) -> torch.Tensor:
+        indices = self._training_indices(timesteps)
+        if indices is not None:
+            if timestep_type == "weighted":
+                key = (timesteps.device, timesteps.dtype, x0_pred)
+                if getattr(self, "_weight_key", None) != key:
+                    self._weight_values = torch.tensor(
+                        x0_weighing_scheme if x0_pred else default_weighing_scheme,
+                        device=timesteps.device, dtype=timesteps.dtype,
+                    )
+                    self._weight_key = key
+                table = self._weight_values
+            else:
+                table = self.linear_timesteps_weights2 if v2 else self.linear_timesteps_weights
+                table = table.to(timesteps.device)
+            return table[indices].flatten()
+
         # Get the indices of the timesteps
         step_indices = [(self.timesteps == t).nonzero().item()
                         for t in timesteps]
@@ -78,10 +117,14 @@ class CustomFlowMatchEulerDiscreteScheduler(FlowMatchEulerDiscreteScheduler):
 
     def get_sigmas(self, timesteps: torch.Tensor, n_dim, dtype, device) -> torch.Tensor:
         sigmas = self.sigmas.to(device=device, dtype=dtype)
-        schedule_timesteps = self.timesteps.to(device)
-        timesteps = timesteps.to(device)
-        step_indices = [(schedule_timesteps == t).nonzero().item()
-                        for t in timesteps]
+        step_indices = self._training_indices(timesteps)
+        if step_indices is None:
+            schedule_timesteps = self.timesteps.to(device)
+            timesteps = timesteps.to(device)
+            step_indices = [(schedule_timesteps == t).nonzero().item()
+                            for t in timesteps]
+        else:
+            step_indices = step_indices.to(device)
 
         sigma = sigmas[step_indices].flatten()
         while len(sigma.shape) < n_dim:

@@ -166,7 +166,10 @@ class LoRAModule(ToolkitModuleMixin, ExtractableModuleMixin, torch.nn.Module):
             return ToolkitModuleMixin.forward(self, x, *args, **kwargs)
 
         org_forwarded = self.org_forward(x, *args, **kwargs)
+        return self.add_to_base(x, org_forwarded)
 
+    def add_to_base(self, x, org_forwarded):
+        """Apply this adapter to its slice of a precomputed base projection."""
         if isinstance(x, QTensor):
             x = x.dequantize()
 
@@ -186,7 +189,7 @@ class LoRAModule(ToolkitModuleMixin, ExtractableModuleMixin, torch.nn.Module):
             lora_input = x.to(self.lora_down.weight.dtype)
             lora_output = self._call_forward(lora_input)
 
-        multiplier = network.torch_multiplier.to(
+        multiplier = self.network_ref().torch_multiplier.to(
             device=lora_output.device,
             dtype=lora_output.dtype,
         )
@@ -217,6 +220,9 @@ class TopKLoRAModule(LoRAModule):
 
     def _lora_down_forward(self, x):
         network = self.network_ref()
+        schedule = getattr(network, "_anima_topk_schedule", None)
+        if schedule is not None and torch.is_grad_enabled():
+            return schedule(self.lora_down(x), network.topk_lora, self.training)
         return topk_features(
             self.lora_down(x), network.topk_k, network.topk_lora, training=self.training,
         )
@@ -920,6 +926,9 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
         k = self.topk_lora.k_at(step, total)
         if self.topk_k != k or step == 0:
             print(f"[TopKLoRA] step {step}/{total}, active k={k}/{self.topk_lora.rank}")
+            schedule = getattr(self, "_anima_topk_schedule", None)
+            if schedule is not None:
+                schedule.update(k)
         self.topk_k = k
 
     def _report_nora_modules(self):

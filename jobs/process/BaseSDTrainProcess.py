@@ -11,6 +11,7 @@ import tempfile
 import random
 import shutil
 from collections import OrderedDict
+from contextlib import nullcontext
 import os
 import re
 import traceback
@@ -140,6 +141,10 @@ class BaseSDTrainProcess(BaseTrainProcess):
         model_config['dtype'] = self.train_config.dtype
         self.model_config = ModelConfig(**model_config)
         validate_topk_training(self.network_config, self.model_config, self.train_config)
+        from toolkit.anima_options import AnimaOptions
+        self.anima_options = AnimaOptions.parse(self.train_config.anima_optimizations)
+        self.anima_options.configure(self.model_config, self.train_config, self.network_config,
+                                     arch=model_config.get("arch"))
 
         self.save_config = SaveConfig(**self.get_conf('save', {}))
         self.sample_config = SampleConfig(**self.get_conf('sample', {}))
@@ -175,7 +180,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
         
         # add dataset text embedding cache to their config
         if self.train_config.cache_text_embeddings:
-            for raw_dataset in raw_datasets:
+            for raw_dataset in raw_datasets or []:
+                self.anima_options.prepare_dataset(raw_dataset)
                 raw_dataset['cache_text_embeddings'] = True
 
         # pass diff output preservation to the datasets so the data loader can build
@@ -1143,6 +1149,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
         return params
 
     def get_sigmas(self, timesteps, n_dim=4, dtype=torch.float32):
+        if self.anima_options.enabled and hasattr(self.sd.noise_scheduler, 'gather_training_timesteps'):
+            return self.sd.noise_scheduler.get_sigmas(timesteps, n_dim, dtype, self.device)
         sigmas = self.sd.noise_scheduler.sigmas.to(device=self.device, dtype=dtype)
         schedule_timesteps = self.sd.noise_scheduler.timesteps.to(self.device)
         timesteps = timesteps.to(self.device)
@@ -1508,7 +1516,11 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     timestep_indices = torch.where(force_first, torch.zeros_like(timestep_indices), timestep_indices)
             with self.timer('convert_timestep_indices_to_timesteps'):
                 # convert the timestep_indices to a timestep
-                timesteps = self.sd.noise_scheduler.timesteps[timestep_indices.long()]
+                scheduler = self.sd.noise_scheduler
+                if self.anima_options.enabled and hasattr(scheduler, 'gather_training_timesteps'):
+                    timesteps = scheduler.gather_training_timesteps(timestep_indices.long())
+                else:
+                    timesteps = scheduler.timesteps[timestep_indices.long()]
                 
             with self.timer('prepare_noise'):
                 # get noise
@@ -2056,6 +2068,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
         self.hook_after_sd_init_before_load()
         # run base sd process run
+        if self.anima_options.enabled:
+            self.sd.anima_options = self.anima_options
         self.sd.load_model()
         
         self.sd.add_after_sample_image_hook(self.sample_step_hook)
@@ -2560,6 +2574,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
             )
 
         self.resolve_epoch_steps()
+        self.anima_options.check_fold_steps(self.train_config.steps)
 
         # a fresh text-embedding cache leaves the text encoder on the gpu (the
         # datasets don't restore placement: that would bounce it per dataset).
@@ -2601,6 +2616,15 @@ class BaseSDTrainProcess(BaseTrainProcess):
         ### HOOK ###
         self.hook_before_train_loop()
 
+        anima_memory = None
+        token_folding = None
+        if self.anima_options.enabled:
+            anima_memory = self.sd.install_training_optimizations(
+                self.train_config, self.network, checkpointing=self.resolution_checkpointing
+            )
+            if self.anima_options.folding:
+                token_folding = self.sd.token_folding
+
         # ============================================================
         # COMPILE
         #
@@ -2614,6 +2638,10 @@ class BaseSDTrainProcess(BaseTrainProcess):
         if self.model_config.compile:
             compiled_refs = []  # (block_list, index, original_block) for rollback on failure
             try:
+                if self.anima_options.enabled and self.device_torch.type == "cuda":
+                    from torch.utils._triton import has_triton
+                    if not has_triton():
+                        raise RuntimeError("Triton unavailable for Anima CUDA compilation")
                 inner_unet_check = unwrap_model(self.sd.unet)
                 is_unet_offloaded = any(
                     hasattr(module, '_memory_manager') for module in inner_unet_check.modules()
@@ -2675,6 +2703,12 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     inner_unet = unwrap_model(self.sd.unet)
 
                     compiled_block_count = 0
+                    mark_anima = (self.anima_options.enabled and self.anima_options.dynamic_sequence
+                                  and compile_dynamic and getattr(getattr(inner_unet, "transformer", None),
+                                                                  "_anima_accelerated", False))
+                    if mark_anima:
+                        from extensions_built_in.diffusion_models.anima.optimizations import mark_sequence
+                        print_acc("[Anima] Compiling Cosmos blocks with dynamic image token length")
 
                     for attr_name in BLOCK_LIST_ATTRS:
                         # attr_name may be a dotted path for models that nest their
@@ -2699,12 +2733,15 @@ class BaseSDTrainProcess(BaseTrainProcess):
                                 continue
 
                             compiled_refs.append((block_list, i, block))
+                            sequence_only = mark_anima and attr_name == "transformer.transformer_blocks"
                             block_list[i] = torch.compile(
                                 block,
                                 mode=compile_mode,
-                                dynamic=compile_dynamic,
+                                dynamic=None if sequence_only else compile_dynamic,
                                 fullgraph=compile_fullgraph,
                             )
+                            if sequence_only:
+                                block_list[i].register_forward_pre_hook(mark_sequence)
                             compiled_block_count += 1
 
                     if compiled_block_count > 0:
@@ -2999,7 +3036,9 @@ class BaseSDTrainProcess(BaseTrainProcess):
             did_oom = False
             loss_dict = None
             try:
-                with self.accelerator.accumulate(self.modules_being_trained):
+                # One absolute step covers every microbatch, including when resuming.
+                fold_scope = token_folding.for_step(step) if token_folding is not None else nullcontext()
+                with self.accelerator.accumulate(self.modules_being_trained), fold_scope:
                     loss_dict = self.hook_train_loop(batch_list)
             except torch.cuda.OutOfMemoryError:
                 did_oom = True
@@ -3009,6 +3048,10 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 else:
                     raise  # not an OOM; surface real errors
             if did_oom:
+                if anima_memory is not None:
+                    anima_memory.on_oom()
+                if token_folding is not None:
+                    token_folding.on_oom()
                 self.num_consecutive_oom += 1
                 if self.num_consecutive_oom > 3:
                     raise RuntimeError("OOM during training step 3 times in a row, aborting training")
