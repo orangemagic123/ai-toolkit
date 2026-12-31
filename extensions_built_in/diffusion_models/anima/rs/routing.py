@@ -2,11 +2,13 @@
 # Adapted from RS Anima boost routing.py for ai-toolkit. See NOTICE.
 """Plan ordinary autograd vs. checkpoint replay outside compiled Cosmos blocks."""
 from functools import lru_cache
+from itertools import count
 from typing import NamedTuple
 
 import torch
 
-from toolkit.util.gradient_checkpointing import checkpoint_indices
+from toolkit.util.gradient_checkpointing import ResolutionCheckpointing, checkpoint_indices
+from ..training_loop import _Reuse
 
 
 _MIB = 1 << 20
@@ -63,7 +65,7 @@ def lokr_cost(blocks, layers):
 
 
 def plan_counts(free, reserve_mib, batch, tokens, context, width, depth, rank, *,
-                compact=False, minimum=0, cache=False, lokr=None):
+                compact=False, minimum=0, cache=False, lokr=None, looping=False):
     """Conservative BF16 cost model calibrated on Cosmos, including trainable AdaLN.
 
     Count only *additional* bytes relative to checkpointing every block. Each
@@ -74,6 +76,10 @@ def plan_counts(free, reserve_mib, batch, tokens, context, width, depth, rank, *
     text = 2 * batch * context * width
     checkpoint_inputs = depth * image
     workspace = max(384 * _MIB, 32 * image + 4 * text)
+    if looping:
+        # Depth already counts each visit. Also allow for the original
+        # output, interpolation and mixed-row selection live at the same time.
+        workspace += 3 * image
     spare = free - reserve_mib * _MIB - workspace - checkpoint_inputs
     # 4D GELU outputs are regenerated in the compact MLP. The attention and
     # residual tensors still need a full per-layer allowance.
@@ -94,9 +100,24 @@ def plan_counts(free, reserve_mib, batch, tokens, context, width, depth, rank, *
 
 
 @lru_cache(maxsize=256)
-def extra_direct(depth, percent, affordable):
+def checked_calls(counts, percent):
+    """Expand the user's resolution policy *after* selecting the outer slots."""
+    slots = checkpoint_indices(len(counts), percent)
+    if len(counts) == sum(counts):
+        return slots
+    checked = set()
+    start = 0
+    for i, size in enumerate(counts):
+        if i in slots:
+            checked.update(range(start, start + size))
+        start += size
+    return frozenset(checked)
+
+
+@lru_cache(maxsize=256)
+def extra_direct(depth, percent, affordable, counts=None):
     """Only bypass existing checkpoints. Keep all user-selected direct blocks."""
-    checked = checkpoint_indices(depth, percent)
+    checked = checked_calls(counts, percent) if counts else checkpoint_indices(depth, percent)
     additional = max(0, affordable - (depth - len(checked)))
     # Backward frees the suffix before replaying the first checkpoint.
     return frozenset(sorted(checked, reverse=True)[:additional])
@@ -108,6 +129,8 @@ class AdaptiveCheckpoints:
                  lokr=None, warmup=1):
         self.blocks = transformer.transformer_blocks  # live list, including after block compilation
         self.original = transformer._gradient_checkpointing_func
+        self.inner = (getattr(self.original, "for_selected_block", self.original)
+                      if isinstance(control, ResolutionCheckpointing) else self.original)
         self.control = control
         self.reserve_mib = reserve_mib
         self.rank = rank
@@ -116,18 +139,21 @@ class AdaptiveCheckpoints:
         self.warmup = warmup
         self.log = log
         self.replay = replay
-        self.cached = frozenset()
-        self.bypass = frozenset()
+        self._clear_routes()
         self.disabled = False
         self.last = {}
         self.warmed = False
+
+    def _clear_routes(self):
+        self.cached = frozenset()
+        self.bypass = frozenset()
+        self.loop_checked = frozenset()
 
     def on_oom(self):
         # Never retry an incomplete optimizer update or silently change the batch.
         if not self.disabled:
             self.disabled = True
-            self.bypass = frozenset()
-            self.cached = frozenset()
+            self._clear_routes()
             self.log("[Anima RS] OOM: reverting to configured checkpointing for the rest of this job")
 
     def _plan(self, args):
@@ -140,6 +166,16 @@ class AdaptiveCheckpoints:
                 or x.ndim != 3 or text.ndim != 3 or text.shape[0] != x.shape[0]
                 or (len(args) > 6 and args[6] is not None)):
             return
+        # Loop scope changes the live list only for predictions that actually
+        # repeat. A mixed row mask still executes each call on the full batch.
+        counts = tuple(b.call_count if isinstance(b, _Reuse) else 1 for b in self.blocks)
+        depth = sum(counts)
+        looping = depth != len(counts)
+        if looping:
+            # Even during warm-up, split a selected range into one checkpoint
+            # per call so backward never has to materialize the whole range.
+            self.loop_checked = frozenset(id(self.blocks[i]) for i in checkpoint_indices(len(counts), pct)
+                                          if counts[i] > 1)
         if not self.warmed:
             # LoKr can have large optimizer states. Leave the first accumulation
             # window on the configured path before sampling available memory.
@@ -147,17 +183,17 @@ class AdaptiveCheckpoints:
             self.warmed = self.warmup <= 0
             return
         batch, tokens, width = x.shape
-        depth = len(self.blocks)
         try:
             free = memory_budget(x.device)
         except (AttributeError, KeyError, RuntimeError, NotImplementedError) as exc:
             self.disabled = True
+            self._clear_routes()
             self.log(f"[Anima RS] No CUDA memory telemetry, keeping configured checkpoints: {exc}")
             return
-        checked = checkpoint_indices(depth, pct)
+        checked = checked_calls(counts, pct)
         cache = (self.replay is not None and not self.replay.disabled and tokens >= 1024
                  and text.shape[1] < tokens and not any(arg is not None for arg in args[5:]))
-        key = (batch, tokens, text.shape[1], pct, cache)
+        key = (batch, tokens, text.shape[1], pct, cache, counts)
         old = self.last.get(key)
         # The first visit to a bucket may need new allocator segments during
         # backward. Reserve a little more until we can observe fragmentation.
@@ -165,19 +201,27 @@ class AdaptiveCheckpoints:
             free -= 512 * _MIB
         affordable, retained = plan_counts(
             free, self.reserve_mib, batch, tokens, text.shape[1], width, depth, self.rank,
-            compact=self.compact, minimum=depth - len(checked), cache=cache, lokr=self.lokr,
+            compact=self.compact, minimum=depth - len(checked), cache=cache, lokr=self.lokr, looping=looping,
         )
         if old is not None and affordable == old[0] + 1 and affordable < depth:
             affordable = old[0]  # avoid jitter at an allocator boundary
             retained += int(cache)
-        extra = extra_direct(depth, pct, affordable)
-        self.bypass = frozenset(id(self.blocks[i]) for i in extra)
+        extra = extra_direct(depth, pct, affordable, counts)
+        # A block can be visited many times with different inputs. Store only
+        # the outer slot identity and local call ordinal, never a tensor.
+        keys = []
+        for block, size in zip(self.blocks, counts):
+            if size == 1:
+                keys.append(id(block))
+            else:
+                keys.extend((id(block), visit) for visit in range(size))
+        self.bypass = frozenset(keys[i] for i in extra)
         # The first block often has a constant latent input. Its different
         # requires_grad flag would compile an extra graph for a single call.
         candidates = checked - extra
         if not x.requires_grad:
             candidates = candidates - {0}
-        self.cached = frozenset(id(self.blocks[i]) for i in sorted(candidates, reverse=True)[:retained])
+        self.cached = frozenset(keys[i] for i in sorted(candidates, reverse=True)[:retained])
         retained = len(self.cached)
         if old != (affordable, retained):
             if len(self.last) >= 128:
@@ -186,19 +230,32 @@ class AdaptiveCheckpoints:
             replay = len(checked) - len(extra)
             self.log(f"[Anima RS] batch={batch}, tokens={tokens}, text={text.shape[1]}, "
                      f"direct={depth - replay}/{depth}, checkpoint={replay}, cache_self={retained}, "
-                     f"configured={pct}%, headroom={self.reserve_mib} MiB")
+                     f"configured={pct}%, headroom={self.reserve_mib} MiB"
+                     + (f", loop_extra={depth - len(counts)}" if looping else ""))
 
-    def __call__(self, fn, *args, **kwargs):
-        if not self.disabled and fn is self.blocks[0]:
-            self.bypass = frozenset()
-            self.cached = frozenset()
-            if fn.training and torch.is_grad_enabled():
-                self._plan(args)
-        if id(fn) in self.bypass:
+    def _dispatch(self, key, fn, args, kwargs, checkpoint):
+        if key in self.bypass:
             return fn(*args, **kwargs)
-        if (id(fn) in self.cached and not kwargs and args[0].requires_grad
+        if (key in self.cached and not kwargs and args[0].requires_grad
                 and not any(arg is not None for arg in args[5:])):
             result = self.replay(fn, args)
             if result is not None:
                 return result
-        return self.original(fn, *args, **kwargs)
+        return checkpoint(fn, *args, **kwargs)
+
+    def __call__(self, fn, *args, **kwargs):
+        if not self.disabled and fn is self.blocks[0]:
+            self._clear_routes()
+            if fn.training and torch.is_grad_enabled():
+                self._plan(args)
+        key = id(fn)
+        if key in self.loop_checked:
+            # Checkpoint the original compiled block, never the temporary loop
+            # wrapper. Each visit owns its own selective checkpoint context.
+            visits = count()
+
+            def invoke(block, hidden):
+                return self._dispatch((key, next(visits)), block, (hidden, *args[1:]), kwargs, self.inner)
+
+            return fn.run(args[0], invoke)
+        return self._dispatch(key, fn, args, kwargs, self.original)

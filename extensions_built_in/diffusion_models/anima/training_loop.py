@@ -102,15 +102,26 @@ class _Reuse(nn.Module):
         self.blocks = tuple(blocks)
         self.opt = opt
         self.mask = mask
+        self.training = self.blocks[-1].training
+
+    @property
+    def call_count(self):
+        # In range mode all but the last block of the first pass have already
+        # run in their ordinary transformer slots.
+        return 1 + (self.opt.passes - 1) * len(self.blocks)
 
     def forward(self, hidden_states, *args, **kwargs):
+        return self.run(hidden_states, lambda block, x: block(x, *args, **kwargs))
+
+    def run(self, hidden_states, invoke):
+        """Keep interpolation and row selection identical for every execution policy."""
         opt = self.opt
         last = self.blocks[-1]
-        first_output = last(hidden_states, *args, **kwargs)
+        first_output = invoke(last, hidden_states)
         if opt.mode == "layer":
             z = torch.lerp(hidden_states, first_output, 1. / opt.passes)
             for _ in range(1, opt.passes):
-                z = torch.lerp(z, last(z, *args, **kwargs), 1. / opt.passes)
+                z = torch.lerp(z, invoke(last, z), 1. / opt.passes)
             result = z if opt.strength == 1 else torch.lerp(first_output, z, opt.strength)
         else:
             # Standard Anima passes the same conditioning to each Cosmos block.
@@ -118,7 +129,7 @@ class _Reuse(nn.Module):
             for _ in range(1, opt.passes):
                 z = result
                 for block in self.blocks:
-                    z = block(z, *args, **kwargs)
+                    z = invoke(block, z)
                 result = z if opt.strength == 1 else torch.lerp(result, z, opt.strength)
         if self.mask is None:
             return result

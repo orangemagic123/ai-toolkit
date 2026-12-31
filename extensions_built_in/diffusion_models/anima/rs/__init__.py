@@ -26,8 +26,6 @@ def _unsupported(transformer, network, train, device):
            or type(b.attn1.processor) is not AnimaAttention or type(b.attn2.processor) is not AnimaAttention
            for b in blocks):
         return "requires BF16 Cosmos attention with width 2048"
-    if getattr(train, "anima_loop", None) and train.anima_loop.get("enabled", False):
-        return "Anima Loop has its own activation lifetime"
     layers = getattr(network, "unet_loras", None)
     regular = layers and all(type(l) is LoRAModule and not l.full_rank and l.nora_mode != "continuous"
                              and l.lora_dim <= 256 for l in layers)

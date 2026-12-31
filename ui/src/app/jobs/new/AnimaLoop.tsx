@@ -6,6 +6,7 @@ import {
   animaDepth,
   animaLoopError,
   defaultAnimaLoop,
+  extraLoopCalls,
   loopShare,
   loopTimesteps,
   stepIndex,
@@ -60,9 +61,8 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
   const error = animaLoopError(proc);
   const [lo, hi] = loopTimesteps(cfg);
   const custom = cfg.window === 'timestep';
-  const blockCount = cfg.last_block - cfg.first_block + 1;
-  const extra = blockCount * (cfg.passes - 1);
-  const inactive = cfg.passes === 1 || cfg.strength === 0 || cfg.probability === 0;
+  const extra = extraLoopCalls(cfg);
+  const inactive = extra === 0;
   const amount = loopShare(proc, lo, hi, cfg.probability);
   const stepFrom = stepIndex(cfg.start_percent, cfg.ref_steps);
   const stepTo = stepIndex(cfg.end_percent, cfg.ref_steps);

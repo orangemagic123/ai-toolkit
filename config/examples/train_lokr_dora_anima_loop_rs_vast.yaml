@@ -1,0 +1,106 @@
+---
+# Single NVIDIA GPU on Linux. See docs/anima-loop-rs-ko.md.
+# Full LoKr + DoRA. Auto factorization keeps the adapter small.
+# Keep the same factor and rank settings when resuming a checkpoint.
+# Use one image plus one same-stem MOSS JSON per example.
+# For plain .txt captions change caption_format to text, caption_ext to txt,
+# and caption_mode to single. No external flash-attn wheel is required.
+job: extension
+config:
+  name: anima_loop_rs_vast_lokr_dora
+  process:
+    - type: diffusion_trainer
+      training_folder: output
+      device: cuda:0
+      performance_log_every: 50
+      network:
+        type: lokr
+        use_dora: true
+        lokr_full_rank: true
+        lokr_factor: -1
+        transformer_only: true
+      save:
+        dtype: bf16
+        save_every: 500
+        max_step_saves_to_keep: 4
+        save_format: safetensors
+      datasets:
+        - folder_path: /workspace/datasets/anima
+          caption_format: moss_json
+          caption_ext: json
+          caption_mode: mixed
+          mixed_weights: {tags: 2, nl: 2, tags_nl: 5, nl_tags: 1}
+          caption_length_weights: {short: 1, medium: 3, long: 6}
+          caption_dropout_rate: 0.05
+          token_dropout_rate: 0.1
+          shuffle_caption: true
+          resolution: [1024]
+          cache_latents_to_disk: true
+          num_workers: 2
+          pin_memory: true
+      train:
+        batch_size: 1
+        gradient_accumulation: 1
+        steps: 2000
+        train_unet: true
+        train_text_encoder: false
+        gradient_checkpointing: true
+        # Full checkpointing for warm-up and the fallback after an OOM.
+        gradient_checkpointing_percent: 100
+        # Anima Loop C mixed (50%). Only eligible predictions can repeat.
+        anima_loop:
+          enabled: true
+          mode: layer
+          first_block: 10
+          last_block: 17
+          passes: 2
+          strength: 1
+          probability: 0.5
+          window: progress
+          start_percent: 0
+          end_percent: 0.4
+          ref_steps: 30
+          shift: 3
+          apply_to_samples: false
+        anima_optimizations:
+          enabled: true
+          attention: auto
+          # DoRA modifies the whole projection. Keep QKV projections separate.
+          fuse_qkv: false
+          dynamic_sequence: true
+          fast_lokr: true
+          cache_conditioning: true
+          cache_batch_size: 8
+          caption_variants: 4
+          rs_memory: true
+          rs_reserve_mib: 3072
+          rs_replay: true
+          # Shared key for compact projections, including LoKr + DoRA.
+          rs_lora: true
+          rs_norm: true
+        attention_backend: native
+        noise_scheduler: flowmatch
+        timestep_type: weighted
+        optimizer: adamw
+        lr: 0.0001
+        dtype: bf16
+        skip_first_sample: true
+        disable_sampling: true
+      model:
+        name_or_path: circlestone-labs/Anima-Base-v1.0-Diffusers
+        arch: anima
+        quantize: false
+        quantize_te: false
+        low_vram: false
+        compile: true
+        block_compile: true
+        compile_mode: default
+        compile_dynamic: true
+      sample:
+        sampler: flowmatch
+        sample_every: 500
+        width: 1024
+        height: 1024
+        sample_steps: 24
+        neg: ""
+        samples: []

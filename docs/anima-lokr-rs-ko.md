@@ -2,6 +2,8 @@
 
 [전체 설정 예시](../config/examples/train_lokr_dora_anima_rs_vast.yaml) · [GUI 화면](./anima-lokr-rs-gui-preview.png) · [일반 LoRA와 공통 조건](./anima-rs-ko.md)
 
+**Anima Loop**와 함께 사용하려면 [루프용 설치 파일과 설정](./anima-loop-rs-ko.md)을 참고한다. PR #30 시점의 배포본은 루프를 켜면 RS를 건너뛴다.
+
 **Anima Base 28블록, NVIDIA CUDA, BF16**을 사용한다. Full LoKr와 분해형 LoKr 모두 DoRA를 켜면 대상이 된다. 기존 작업은 저장된 스위치를 그대로 읽는다. RS를 켜 둔 LoKr + DoRA 작업은 이제 조건을 만족하면 RS를 사용한다. 예전 동작을 원하면 RS 네 항목만 끄면 된다.
 
 ## GUI
@@ -25,7 +27,7 @@
 - 자동 조절에는 Flash 또는 cuDNN SDPA가 필요하다. 기존 해상도별 체크포인팅 비율은 재계산할 블록의 상한으로 남는다. 메모리가 부족하면 자동 조절과 선택적 재사용이 중단되며 기존 학습기의 OOM 처리를 따른다.
 - 선택적 재사용은 자동 조절을 켰을 때 동작한다. 어댑터 드롭아웃 0, 마스크 없는 이미지 토큰 1,024개 이상, 이미지보다 짧은 텍스트 문맥이 필요하다. 모든 블록이 직접 실행되거나 여유 메모리가 작으면 `cache_self=0`일 수 있다. Fold·Route 사용 중에는 전체 토큰 구간에만 두 기능이 적용된다.
 - 중간값 절약은 편향 없는 고정 Linear, FP32 DoRA 크기 파라미터, 드롭아웃이 없는 어댑터를 대상으로 한다. 훅이나 별도 메모리 관리가 있는 레이어는 기존 경로를 쓴다. 분해형 LoKr와 Triton 사전 검사를 통과하지 못한 레이어에서도 지원되는 PyTorch 복원 경로를 쓸 수 있다.
-- 본체와 텍스트 인코더를 고정한다. Anima Loop, Anima-2.9B, TopK 혼합, 양자화된 본체, Low VRAM, 레이어 오프로딩, 전체 모델 컴파일, 단독 LoKr, LoRA + DoRA는 RS를 건너뛴다. 기존 QKV 통합은 DoRA가 적용된 그룹을 합치지 않는다.
+- 본체와 텍스트 인코더를 고정한다. Anima-2.9B, TopK 혼합, 양자화된 본체, Low VRAM, 레이어 오프로딩, 전체 모델 컴파일, 단독 LoKr, LoRA + DoRA는 RS를 건너뛴다. 기존 QKV 통합은 DoRA가 적용된 그룹을 합치지 않는다.
 
 ## Vast.ai에서 적용하기
 

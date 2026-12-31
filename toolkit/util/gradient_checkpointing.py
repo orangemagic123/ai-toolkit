@@ -55,6 +55,9 @@ class ResolutionCheckpointing:
                             return original(fn, *args, **kwargs)
             # Preserve checkpointing for calls that do not identify a block.
             return original(fn, *args, **kwargs)
+        # A selected composite block can checkpoint its inner calls separately.
+        # Do not re-select them by their positions in the outer ModuleList.
+        checkpoint.for_selected_block = original
         return checkpoint
 
     def install(self, model, log):

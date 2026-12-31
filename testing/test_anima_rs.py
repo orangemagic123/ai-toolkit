@@ -235,8 +235,7 @@ class ModelTest(unittest.TestCase):
         with patch.object(torch.version, "cuda", "13.0"):
             self.assertIsNone(reason())
             train.anima_loop = {"enabled": True}
-            self.assertIn("Loop", reason())
-            train.anima_loop = None
+            self.assertIsNone(reason())
             train.train_text_encoder = True
             self.assertIn("frozen", reason())
             train.train_text_encoder = False
