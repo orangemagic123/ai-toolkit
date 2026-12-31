@@ -514,6 +514,10 @@ class CaptionProcessingDTOMixin:
             self.raw_caption_short = short_caption
             self.mixed_caption_selection = mixed_caption_selection
 
+        if getattr(self.dataset_config, "anima_caption_variants", 0):
+            # Plain TXT items can also switch variants across visits.
+            self._text_embedding_path = self._dop_text_embedding_path = None
+            self._dopsd_text_embedding_path = None
         self.caption = self.get_caption()
         if self.raw_caption_short is not None:
             self.caption_short = self.get_caption(short_caption=True)
@@ -564,6 +568,7 @@ class CaptionProcessingDTOMixin:
             add_if_not_present=False,
             drop_unprotected=False,
             selection=None,
+            rng=None,
     ):
         """Process only the tag section of a selected mixed caption."""
         if selection is None:
@@ -594,13 +599,14 @@ class CaptionProcessingDTOMixin:
         if (
             not drop_unprotected
             and self.dataset_config.token_dropout_rate > 0
-            and not self.dataset_config.cache_text_embeddings
+            and (not self.dataset_config.cache_text_embeddings or rng is not None)
         ):
             processable_tags = drop_caption_tags(
                 processable_tags,
                 self.dataset_config.token_dropout_rate,
                 self.dataset_config.keep_tokens,
                 self.dataset_config.secondary_separator,
+                rng=rng,
             )
 
         # Replace trigger placeholders in every selected section, but decide
@@ -647,10 +653,10 @@ class CaptionProcessingDTOMixin:
         if self.dataset_config.random_triggers and not drop_unprotected:
             num_triggers = self.dataset_config.random_triggers_max
             if num_triggers > 1:
-                num_triggers = random.randint(0, num_triggers)
+                num_triggers = (rng or random).randint(0, num_triggers)
             if num_triggers > 0:
                 extra_tags = ', '.join(
-                    random.sample(self.dataset_config.random_triggers, num_triggers)
+                    (rng or random).sample(self.dataset_config.random_triggers, num_triggers)
                 )
 
         # NL-only variants start with an empty tag section, but can still
@@ -663,6 +669,7 @@ class CaptionProcessingDTOMixin:
             processable_tags = shuffle_caption_tags(
                 processable_tags,
                 self.dataset_config.secondary_separator,
+                rng=rng,
             )
 
         processable_tags = expand_secondary_separator(
@@ -697,6 +704,7 @@ class CaptionProcessingDTOMixin:
             add_if_not_present=False,
             short_caption=False,
             drop_unprotected=None,
+            variant_index=None,
     ):
         # drop_unprotected=None rolls caption dropout. True/False skip the roll,
         # which lets the text embedding cache build the protected-only caption.
@@ -739,12 +747,21 @@ class CaptionProcessingDTOMixin:
                 selection=self.structured_caption_source.short_selection(),
             )
 
+        rng = None
+        count = getattr(self.dataset_config, 'anima_caption_variants', 0)
+        if count and not short_caption and not drop_unprotected:
+            # A local RNG reproduces the same finite set in spawned workers,
+            # across dataset roots, resolutions and resumed training jobs.
+            if variant_index is None:
+                variant_index = random.randrange(count) if count > 1 else 0
+            rng = random.Random(f'anima-v1:{os.path.basename(self.path)}:{variant_index}:{raw_caption}')
         if self.mixed_caption_selection is not None and not short_caption:
             return self._get_mixed_caption(
                 trigger,
                 to_replace_list,
                 add_if_not_present,
                 drop_unprotected=drop_unprotected,
+                rng=rng,
             )
 
         protected_caption, processable_caption, has_keep_separator = split_caption_at_separator(
@@ -764,13 +781,15 @@ class CaptionProcessingDTOMixin:
                 # nothing protected: use the exact blank dropout caption
                 return inject_trigger_into_prompt('', trigger, to_replace_list, add_if_not_present)
         # handle token dropout
-        elif self.dataset_config.token_dropout_rate > 0 and not short_caption and not self.dataset_config.cache_text_embeddings:
+        elif (self.dataset_config.token_dropout_rate > 0 and not short_caption
+              and (not self.dataset_config.cache_text_embeddings or rng is not None)):
             # Only tags after keep_tokens_separator participate in token dropout.
             processable_caption = drop_caption_tags(
                 processable_caption,
                 self.dataset_config.token_dropout_rate,
                 self.dataset_config.keep_tokens,
                 self.dataset_config.secondary_separator,
+                rng=rng,
             )
 
         # Join the processable tags before trigger and random-trigger handling.
@@ -790,10 +809,10 @@ class CaptionProcessingDTOMixin:
         if self.dataset_config.random_triggers and not drop_unprotected:
             num_triggers = self.dataset_config.random_triggers_max
             if num_triggers > 1:
-                num_triggers = random.randint(0, num_triggers)
+                num_triggers = (rng or random).randint(0, num_triggers)
 
             if num_triggers > 0:
-                triggers = random.sample(self.dataset_config.random_triggers, num_triggers)
+                triggers = (rng or random).sample(self.dataset_config.random_triggers, num_triggers)
                 caption = caption + ', ' + ', '.join(triggers)
                 # add random triggers
                 # for i in range(num_triggers):
@@ -805,7 +824,7 @@ class CaptionProcessingDTOMixin:
         if self.dataset_config.shuffle_caption and not drop_unprotected:
             # When a separator is present, caption contains only its processable
             # section here, leaving protected_caption untouched.
-            caption = shuffle_caption_tags(caption, self.dataset_config.secondary_separator)
+            caption = shuffle_caption_tags(caption, self.dataset_config.secondary_separator, rng=rng)
 
         # Group separators are processing hints and must not reach the text encoder.
         caption = expand_secondary_separator(caption, self.dataset_config.secondary_separator)
@@ -2225,10 +2244,10 @@ class LatentCachingFileItemDTOMixin:
         # todo, increment this if we change the latent format to invalidate cache
         self.latent_version = 1
 
-    def get_latent_info_dict(self: 'FileItemDTO'):
+    def get_latent_info_dict(self: 'FileItemDTO', *, refresh_source=False):
         item = OrderedDict([
             ("filename", os.path.basename(self.path)),
-            ("source", source_identity(self.path)),
+            ("source", source_identity(self.path, refresh=refresh_source)),
             ("encoder", self.latent_cache_identity),
             ("standardize_images", getattr(self.dataset_config, "standardize_images", False)),
             ("scale_to_width", self.scale_to_width),
@@ -2293,7 +2312,7 @@ class LatentCachingFileItemDTOMixin:
             # we store latents in a folder in same path as image called _latent_cache
             img_dir = os.path.dirname(self.path)
             latent_dir = os.path.join(img_dir, '_latent_cache')
-            hash_dict = self.get_latent_info_dict()
+            hash_dict = self.get_latent_info_dict(refresh_source=recalculate and self._latent_path is not None)
             filename_no_ext = os.path.splitext(os.path.basename(self.path))[0]
             # get base64 hash of md5 checksum of hash_dict
             hash_input = json.dumps(hash_dict, sort_keys=True).encode('utf-8')
@@ -2902,6 +2921,29 @@ class TextEmbeddingCachingMixin:
         self.is_caching_text_embeddings = self.dataset_config.cache_text_embeddings
 
     def _iter_caption_cache_items(self):
+        for item in self._iter_caption_selections():
+            config = item.dataset_config
+            count = getattr(config, 'anima_caption_variants', 0)
+            if not count:
+                yield item
+                continue
+            saved = item.caption, getattr(item, 'caption_dop', None)
+            try:
+                seen = set()
+                for index in range(count):
+                    caption = item.get_caption(drop_unprotected=False, variant_index=index)
+                    if caption in seen:
+                        continue
+                    seen.add(caption)
+                    item.caption = item.caption_dop = caption
+                    if config.diff_output_preservation and item.trigger_word is not None:
+                        item.caption_dop = caption.replace(item.trigger_word, config.diff_output_preservation_class)
+                    yield item
+            finally:
+                item.caption, item.caption_dop = saved
+                item._text_embedding_path = item._dop_text_embedding_path = None
+
+    def _iter_caption_selections(self):
         """Cache all enabled JSON choices; restore each item's training state."""
         for file_item in self.file_list:
             if file_item.caption is None:
@@ -2911,6 +2953,26 @@ class TextEmbeddingCachingMixin:
                     file_item.load_caption(self.caption_dict)
             source = getattr(file_item, 'structured_caption_source', None)
             if source is None:
+                # Mixed TXT uses a different representation from MOSS. Enumerate
+                # every enabled choice before selecting its seeded tag variants.
+                pair = getattr(file_item, 'mixed_caption_sources', None)
+                config = file_item.dataset_config
+                if pair and getattr(config, 'anima_caption_variants', 0):
+                    from dataclasses import replace
+                    from toolkit.caption_utils import split_caption_at_separator
+                    tags, nl = pair
+                    prefix, suffix, _ = split_caption_at_separator(tags, config.keep_tokens_separator)
+                    if (prefix.strip() or suffix.strip()) and nl.strip():
+                        selection, raw = file_item.mixed_caption_selection, file_item.raw_caption
+                        try:
+                            for choice, weight in config.mixed_weights.items():
+                                if weight > 0:
+                                    file_item.mixed_caption_selection = replace(selection, variant=choice)
+                                    file_item.raw_caption = file_item.mixed_caption_selection.render()
+                                    yield file_item
+                        finally:
+                            file_item.mixed_caption_selection, file_item.raw_caption = selection, raw
+                        continue
                 yield file_item
                 continue
             fields = (
@@ -2954,6 +3016,8 @@ class TextEmbeddingCachingMixin:
         with accelerator.main_process_first():
             print_acc(f"Caching text_embeddings for {self.dataset_path}")
             print_acc(" - Saving text embeddings to disk")
+            writer = (self.sd.new_conditioning_cache_writer()
+                      if getattr(self.sd, "cache_conditioning", False) else None)
             
             did_move = False
 
@@ -3097,6 +3161,8 @@ class TextEmbeddingCachingMixin:
                             prompt_embeds.save(path)
                             del prompt_embeds
                         file_item.tensor = None
+                    elif writer is not None:
+                        writer.add(encode_targets)
                     else:
                         for path, caption in encode_targets:
                             prompt_embeds: PromptEmbeds = self.sd.encode_prompt(caption)
@@ -3152,6 +3218,8 @@ class TextEmbeddingCachingMixin:
                             del prompt_embeds
                 file_item.is_text_embedding_cached = True
                 i += 1
+            if writer is not None:
+                writer.flush()
             # restore device state
             # if did_move:
             #     self.sd.restore_device_state()

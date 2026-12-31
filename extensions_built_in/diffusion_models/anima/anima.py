@@ -1,6 +1,6 @@
 import os
 from contextlib import nullcontext
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 import torch
 import yaml
@@ -52,10 +52,13 @@ class AnimaPromptEmbeds(PromptEmbeds):
         t5_input_ids: torch.Tensor,
         qwen_attention_mask: torch.Tensor,
         t5_attention_mask: torch.Tensor,
+        conditioned: Optional[torch.Tensor] = None,
     ):
         super().__init__(qwen_prompt_embeds, attention_mask=qwen_attention_mask)
         self.t5_input_ids = t5_input_ids
         self.t5_attention_mask = t5_attention_mask
+        # Keep the original inputs too, for previews and mixed CFG batches.
+        self.conditioned = conditioned
 
     @staticmethod
     def _device_from_to_args(args, kwargs):
@@ -80,6 +83,8 @@ class AnimaPromptEmbeds(PromptEmbeds):
         self.attention_mask = self._move_token_tensor(self.attention_mask, args, kwargs)
         self.t5_input_ids = self._move_token_tensor(self.t5_input_ids, args, kwargs)
         self.t5_attention_mask = self._move_token_tensor(self.t5_attention_mask, args, kwargs)
+        if self.conditioned is not None:
+            self.conditioned = self.conditioned.to(*args, **kwargs)
         return self
 
     def detach(self):
@@ -88,6 +93,7 @@ class AnimaPromptEmbeds(PromptEmbeds):
             self.t5_input_ids.detach(),
             self.attention_mask.detach(),
             self.t5_attention_mask.detach(),
+            None if self.conditioned is None else self.conditioned.detach(),
         )
 
     def clone(self):
@@ -96,6 +102,7 @@ class AnimaPromptEmbeds(PromptEmbeds):
             self.t5_input_ids.clone(),
             self.attention_mask.clone(),
             self.t5_attention_mask.clone(),
+            None if self.conditioned is None else self.conditioned.clone(),
         )
 
     def expand_to_batch(self, batch_size):
@@ -108,6 +115,7 @@ class AnimaPromptEmbeds(PromptEmbeds):
             self.t5_input_ids.expand(batch_size, -1).clone(),
             self.attention_mask.expand(batch_size, -1).clone(),
             self.t5_attention_mask.expand(batch_size, -1).clone(),
+            None if self.conditioned is None else self.conditioned.expand(batch_size, -1, -1).clone(),
         )
 
     def save(self, path: str):
@@ -118,6 +126,7 @@ class AnimaPromptEmbeds(PromptEmbeds):
                 "qwen_attention_mask": self.attention_mask.cpu(),
                 "t5_input_ids": self.t5_input_ids.cpu(),
                 "t5_attention_mask": self.t5_attention_mask.cpu(),
+                **({"conditioned": self.conditioned.contiguous().cpu()} if self.conditioned is not None else {}),
             },
             path,
             metadata={"class_name": self.__class__.__name__},
@@ -131,6 +140,7 @@ class AnimaPromptEmbeds(PromptEmbeds):
             qwen_attention_mask=state_dict["qwen_attention_mask"],
             t5_input_ids=state_dict["t5_input_ids"],
             t5_attention_mask=state_dict["t5_attention_mask"],
+            conditioned=state_dict.get("conditioned"),
         )
 
     @staticmethod
@@ -164,7 +174,11 @@ class AnimaPromptEmbeds(PromptEmbeds):
     def concat_prompt_embeds(cls, prompt_embeds: list["AnimaPromptEmbeds"], padding_side: str = "right"):
         max_qwen_len = max(prompt.text_embeds.shape[1] for prompt in prompt_embeds)
         max_t5_len = max(prompt.t5_input_ids.shape[1] for prompt in prompt_embeds)
+        conditioned = None
+        if padding_side == "right" and all(p.conditioned is not None for p in prompt_embeds):
+            conditioned = torch.cat([cls._pad_3d(p.conditioned, max_t5_len, "right") for p in prompt_embeds])
         return cls(
+            conditioned=conditioned,
             qwen_prompt_embeds=torch.cat(
                 [cls._pad_3d(prompt.text_embeds, max_qwen_len, padding_side) for prompt in prompt_embeds], dim=0
             ),
@@ -224,6 +238,40 @@ class AnimaEmbedsToImageBlocks(SequentialPipelineBlocks):
 class AnimaModel(BaseModel):
     arch = "anima"
     training_loop = None
+    token_folding = None
+    anima_options = None
+
+    @property
+    def cache_conditioning(self):
+        return bool(self.anima_options and self.anima_options.enabled and self.anima_options.cache_conditioning)
+
+    def install_training_optimizations(self, train, network, *, checkpointing=None):
+        from .optimizations import install
+        transformer = self.trainable_model.transformer
+        if self.anima_options.folding:
+            from .token_folding import TokenFolding
+            # Capture the user's resolution policy before RS installs its full-grid memory planner.
+            self.token_folding = TokenFolding(transformer, self.anima_options, train.steps,
+                                              self.print_and_status_update)
+        return install(transformer, self.anima_options, self.model_config, train, network,
+                       self.print_and_status_update, device=self.device_torch, checkpointing=checkpointing)
+
+    def new_conditioning_cache_writer(self):
+        from .conditioning_cache import AnimaConditionWriter
+        return AnimaConditionWriter(self)
+
+    @torch.no_grad()
+    def encode_prompt_for_cache(self, caption):
+        embeds = self.encode_prompt(caption)
+        if self.cache_conditioning:
+            conditioner = self.trainable_model.text_conditioner
+            if self.train_text_conditioner or any(p.requires_grad for p in conditioner.parameters()):
+                raise ValueError("Cannot precompute an unfrozen Anima text conditioner")
+            output = self._condition_prompt_embeds(embeds, dtype=self.torch_dtype)
+            # The Diffusers conditioner right-pads with zeroes to min_sequence_length.
+            # Store actual tokens only. Restore the tail once on the GPU.
+            embeds.conditioned = output[:, :embeds.t5_input_ids.shape[1]].detach()
+        return embeds
 
     def configure_training_loop(self, config):
         from .training_loop import AnimaTrainingLoop, LoopSettings
@@ -287,6 +335,9 @@ class AnimaModel(BaseModel):
         # Aspect-ratio buckets can exceed diffusers' fixed Cosmos RoPE sequence
         # length even when their total pixel area is within the training target.
         install_dynamic_cosmos_rope(transformer)
+        if self.anima_options and self.anima_options.folding:
+            from .token_folding import check_transformer
+            check_transformer(transformer)
         if self.training_loop is not None:
             self.training_loop.opt.check_depth(len(transformer.transformer_blocks))
             self.print_and_status_update(self.training_loop.report())
@@ -403,6 +454,12 @@ class AnimaModel(BaseModel):
 
     def _condition_prompt_embeds(self, text_embeddings: AnimaPromptEmbeds, dtype=None):
         dtype = dtype or self.trainable_model.transformer.dtype
+        if self.cache_conditioning and text_embeddings.conditioned is not None:
+            output = text_embeddings.conditioned.to(device=self.device_torch, dtype=dtype)
+            length = self.trainable_model.text_conditioner.config.min_sequence_length
+            if output.shape[1] < length:
+                output = torch.nn.functional.pad(output, (0, 0, 0, length - output.shape[1]))
+            return output
         if self.trainable_model.text_conditioner.device != self.device_torch:
             self.trainable_model.text_conditioner.to(self.device_torch)
 
@@ -475,13 +532,17 @@ class AnimaModel(BaseModel):
                 self.trainable_model.transformer, timestep, latent_model_input.shape[0],
                 scale=1000. / self.noise_scheduler.config.num_train_timesteps,
             )
+        elif getattr(self, "token_folding", None) is not None:
+            scope = self.token_folding.for_prediction(self.trainable_model.transformer, latent_model_input)
         timestep = (timestep / self.noise_scheduler.config.num_train_timesteps).to(self.device_torch, self.torch_dtype)
         prompt_embeds = self._condition_prompt_embeds(text_embeddings, dtype=self.torch_dtype)
+        # Cosmos resizes an all-zero mask back to latent size. Avoid the 256x temporary.
+        mask_scale = 1 if self.anima_options and self.anima_options.enabled else 16
         padding_mask = latent_model_input.new_zeros(
             1,
             1,
-            latent_model_input.shape[-2] * 16,
-            latent_model_input.shape[-1] * 16,
+            latent_model_input.shape[-2] * mask_scale,
+            latent_model_input.shape[-1] * mask_scale,
             dtype=self.torch_dtype,
         )
 
@@ -497,9 +558,12 @@ class AnimaModel(BaseModel):
         return noise_pred.squeeze(2)
 
     @staticmethod
-    def _normalize_prompts(prompt: str | List[str | None]) -> List[str]:
-        prompt = [prompt] if isinstance(prompt, str) else prompt
-        return ["" if prompt_item is None else prompt_item for prompt_item in prompt]
+    def _normalize_prompts(prompt: str | None | Literal[False] | List[str | None | Literal[False]]) -> List[str]:
+        # SampleConfig uses False for an omitted negative prompt. encode_prompt
+        # wraps that sentinel in a list before the Qwen and T5 tokenizers run.
+        if isinstance(prompt, str) or prompt is None or prompt is False:
+            prompt = [prompt]
+        return ["" if item is None or item is False else item for item in prompt]
 
     def _get_qwen_prompt_embeds(self, prompt: List[str]):
         text_inputs = self.pipeline.tokenizer(
@@ -526,8 +590,8 @@ class AnimaModel(BaseModel):
 
         conditioner_attention_mask = prompt_attention_mask.clone()
         empty_prompt_mask = conditioner_attention_mask.sum(dim=1) == 0
-        if empty_prompt_mask.any():
-            conditioner_attention_mask[empty_prompt_mask, 0] = 1
+        # No host readback or variable-length boolean indexing for empty prompts.
+        conditioner_attention_mask[:, 0].masked_fill_(empty_prompt_mask, 1)
 
         prompt_embeds = self.pipeline.text_encoder(
             input_ids=text_input_ids,

@@ -65,6 +65,54 @@ const loadModule = (relative, dependencies = {}) => {
   return exports;
 };
 const captionConfig = loadModule('../ui/src/app/jobs/new/captionConfig.ts');
+const animaLoop = loadModule('../ui/src/utils/animaLoop.ts');
+const acceleration = loadModule('../ui/src/utils/animaOptimizations.ts', { './animaLoop': animaLoop });
+const AnimaOptimizations = loadModule('../ui/src/app/jobs/new/AnimaOptimizations.tsx', {
+  '@/components/Card': 'section',
+  '@/utils/animaLoop': animaLoop,
+  '@/utils/animaOptimizations': acceleration,
+}).default;
+const proc = clone(defaultJobConfig.config.process[0]);
+const accelForm = () => AnimaOptimizations({
+  processConfig: proc, onChange: cfg => { proc.train.anima_optimizations = clone(cfg); },
+});
+assert.equal(accelForm(), null, 'other architectures do not display Anima acceleration');
+proc.model.arch = 'anima:2.9b';
+assert.equal(accelForm().props.toggled, false);
+accelForm().props.onToggle(true);
+assert.equal(proc.train.anima_optimizations.attention, 'auto');
+assert.equal(proc.train.anima_optimizations.cache_conditioning, false);
+assert.equal(proc.train.anima_optimizations.cache_batch_size, 8);
+assert.equal(proc.train.anima_optimizations.rs_memory, false);
+assert.equal(proc.train.anima_optimizations.rs_replay, false);
+assert.equal(proc.train.anima_optimizations.rs_lora, false);
+assert.equal(proc.train.anima_optimizations.rs_norm, false);
+assert.equal(proc.train.anima_optimizations.rs_reserve_mib, 2048);
+for (const invalid of [-1, 0.5, 1048577, '2048', null, true]) {
+  proc.train.anima_optimizations.rs_reserve_mib = invalid;
+  assert.match(acceleration.animaOptimizationError(proc), /VRAM/);
+}
+proc.train.anima_optimizations.rs_reserve_mib = 2048;
+for (const key of ['rs_lora', 'rs_memory', 'rs_replay', 'rs_norm']) {
+  proc.train.anima_optimizations[key] = 'true';
+  assert.ok(acceleration.animaOptimizationError(proc));
+  proc.train.anima_optimizations[key] = false;
+}
+proc.train.anima_optimizations.cache_batch_size = 0;
+assert.ok(acceleration.animaOptimizationError(proc));
+proc.train.anima_optimizations.cache_batch_size = 8;
+proc.train.anima_optimizations.cache_conditioning = true;
+assert.equal(acceleration.animaOptimizationError(proc), null);
+assert.equal(captionConfig.captionSettingsErrors({ caption_format: 'moss_json', shuffle_caption: true,
+  token_dropout_rate: .3, random_triggers: ['red'] }, proc.train).length, 0);
+proc.model.model_kwargs.train_text_conditioner = true;
+assert.ok(acceleration.animaOptimizationError(proc));
+proc.model.model_kwargs.train_text_conditioner = false;
+proc.train.anima_optimizations.caption_variants = 0;
+assert.ok(acceleration.animaOptimizationError(proc));
+proc.train.anima_optimizations.caption_variants = 4;
+proc.model.arch = 'flux';
+assert.ok(acceleration.animaOptimizationError(proc));
 const fields = { SelectInput: 'select-field', NumberInput: 'number-field', TextInput: 'text-field', Checkbox: 'switch' };
 const CaptionSettings = loadModule('../ui/src/app/jobs/new/CaptionSettings.tsx', {
   './captionConfig': captionConfig,
@@ -75,6 +123,110 @@ const elements = tree => {
   if (!tree || typeof tree !== 'object') return [];
   return [tree, ...elements(tree.props?.children)];
 };
+// Simulate reopening a pre-RS job, selecting the switches and saving it again.
+const oldJob = clone(defaultJobConfig);
+const legacyProc = oldJob.config.process[0];
+legacyProc.model.arch = 'anima';
+legacyProc.train.anima_optimizations = { enabled: true, attention: 'flash', caption_variants: 6 };
+legacyProc.train.dtype = 'bf16';
+legacyProc.network = { type: 'lora', linear: 32 };
+const savedJob = migrateJobConfig(clone(oldJob));
+const rsProc = savedJob.config.process[0];
+const rsFields = () => elements(AnimaOptimizations({
+  processConfig: rsProc, onChange: cfg => { rsProc.train.anima_optimizations = clone(cfg); },
+}));
+const rsInput = name => rsFields().find(n => n.type === 'input' && n.props.name === name)?.props;
+assert.equal(rsInput('rs_reserve_mib'), undefined);
+for (const name of ['rs_memory', 'rs_replay', 'rs_lora', 'rs_norm']) {
+  assert.equal(rsInput(name).checked, false);
+  rsInput(name).onChange({ target: { checked: true } });
+  assert.equal(rsInput(name).checked, true);
+}
+assert.equal(rsInput('rs_reserve_mib').value, 2048);
+rsInput('rs_reserve_mib').onChange({ target: { value: '3072' } });
+const restored = migrateJobConfig(clone(savedJob)).config.process[0];
+assert.deepEqual(clone(restored.train.anima_optimizations), {
+  ...clone(acceleration.defaultAnimaOptimizations), ...legacyProc.train.anima_optimizations,
+  rs_memory: true, rs_replay: true, rs_lora: true, rs_norm: true, rs_reserve_mib: 3072,
+});
+assert.equal(acceleration.animaOptimizationError(restored), null);
+const skipWarning = () => rsFields().some(n => String(n.props?.children).includes('RS 가속을 건너뜁니다'));
+assert.equal(skipWarning(), false);
+rsProc.model.arch = 'anima:2.9b';
+assert.equal(skipWarning(), true);
+rsProc.model.arch = 'anima';
+rsProc.network.type = 'lokr';
+assert.equal(skipWarning(), true);
+rsInput('rs_memory').onChange({ target: { checked: false } });
+assert.equal(rsInput('rs_reserve_mib'), undefined);
+assert.equal(rsProc.train.anima_optimizations.rs_reserve_mib, 3072);
+// Token reduction changes training behavior. It must stay disabled for old jobs.
+const foldSelect = () => rsFields().find(n => n.type === 'select' && n.props.name === 'fold_mode')?.props;
+rsProc.network.type = 'lora';
+rsProc.train.steps = 35;
+assert.equal(foldSelect().value, 'off');
+assert.equal(rsInput('fold_dense_tail'), undefined);
+assert.equal(acceleration.animaOptimizationError(rsProc), null);
+foldSelect().onChange({ target: { value: 'fold' } });
+assert.equal(rsInput('fold_dense_tail').max, 34);
+assert.equal(rsInput('fold_dense_tail').value, 0);
+assert.equal(rsInput('fold_direct').checked, false);
+rsInput('fold_dense_tail').onChange({ target: { value: '11' } });
+rsInput('fold_direct').onChange({ target: { checked: true } });
+assert.ok(rsFields().some(el => String(el.props?.children).includes('처음 24스텝')));
+assert.ok(rsFields().some(el => el.props?.role === 'note'));
+const foldJob = migrateJobConfig(clone(savedJob));
+const foldProc = foldJob.config.process[0];
+assert.equal(foldProc.train.anima_optimizations.fold_mode, 'fold');
+assert.equal(foldProc.train.anima_optimizations.fold_dense_tail, 11);
+assert.equal(foldProc.train.anima_optimizations.fold_direct, true);
+assert.equal(foldProc.train.anima_optimizations.rs_norm, true);
+assert.equal(acceleration.animaOptimizationError(foldProc), null);
+foldSelect().onChange({ target: { value: 'route' } });
+assert.equal(foldSelect().value, 'route');
+assert.equal(rsInput('fold_dense_tail').value, 11);
+assert.equal(acceleration.animaOptimizationError(rsProc), null);
+for (const patch of [
+  { fold_mode: 'other' }, { fold_direct: 1 }, { fold_dense_tail: false }, { fold_dense_tail: -1 },
+  { fold_dense_tail: 0.5 }, { fold_dense_tail: 35 }, { fold_dense_tail: 2147483648 },
+]) {
+  const other = clone(rsProc);
+  Object.assign(other.train.anima_optimizations, patch);
+  assert.ok(acceleration.animaOptimizationError(other), JSON.stringify(patch));
+}
+for (const modify of [
+  p => { p.train.anima_loop = { enabled: true }; },
+  p => { p.train.train_unet = false; },
+  p => { delete p.network; },
+  p => { p.model.arch = 'anima:2.9b'; },
+  p => { p.model.compile = true; p.model.block_compile = false; },
+  p => { p.model.layer_offloading = true; p.model.layer_offloading_transformer_percent = 0.1; },
+]) {
+  const other = clone(rsProc);
+  modify(other);
+  assert.ok(acceleration.animaOptimizationError(other));
+  other.train.anima_optimizations.enabled = false;
+  assert.equal(acceleration.animaOptimizationError(other), null);
+}
+rsProc.train.train_duration_unit = 'epochs';
+rsProc.train.steps = 1;
+assert.equal(acceleration.animaOptimizationError(rsProc), null);
+assert.ok(rsFields().some(el => String(el.props?.children).includes('에포크를 스텝으로')));
+rsProc.train.train_duration_unit = 'steps';
+foldSelect().onChange({ target: { value: 'off' } });
+assert.equal(acceleration.animaOptimizationError(rsProc), null);
+assert.equal(rsInput('fold_dense_tail'), undefined);
+rsProc.model.arch = 'anima:2.9b';
+assert.equal(foldSelect(), undefined);
+const { handleModelArchChange } = loadModule('../ui/src/app/jobs/new/utils.ts', {
+  '@/utils/animaLoop': animaLoop, '@/utils/basic': { objectCopy: clone },
+});
+foldProc.sample = { samples: [] };
+const changed = {};
+handleModelArchChange([{ name: 'anima' }, { name: 'anima:2.9b' }], 'anima', 'anima:2.9b', foldJob,
+  (value, key) => { changed[key] = value; });
+assert.equal(changed['config.process[0].train.anima_optimizations.fold_mode'], 'off');
+console.log('Anima Fold UI: legacy, enable, route, tail, validation, migration, arch switch and off passed');
 let formDataset = clone(defaultDatasetConfig);
 const train = clone(defaultJobConfig.config.process[0].train);
 const render = () => CaptionSettings({ dataset: formDataset, train, onChange: value => { formDataset = clone(value); } });

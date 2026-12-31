@@ -29,6 +29,7 @@ import { isMac } from '@/helpers/basic';
 import CaptionSettings from './CaptionSettings';
 import LayerExclusions from './LayerExclusions';
 import AnimaLoop from './AnimaLoop';
+import AnimaOptimizations from './AnimaOptimizations';
 import TopKLoRA from './TopKLoRA';
 import { animaDepth } from '@/utils/animaLoop';
 import { topkTargetChange } from '@/utils/topkLora';
@@ -226,6 +227,7 @@ export default function SimpleJob({
   const noraMode = jobConfig.config.process[0].network?.nora ?? 'off';
 
   const { train, datasets, network } = jobConfig.config.process[0];
+  const animaCache = train.anima_optimizations?.enabled && train.anima_optimizations.cache_conditioning;
   const supportsTopK = !!animaDepth(jobConfig.config.process[0].model?.arch);
   const hybridTopK = networkType === 'lokr' && network?.topk_lora != null;
   const validationConfig = train.validation_config;
@@ -1099,7 +1101,10 @@ export default function SimpleJob({
                   />
                 )}
 
-                {!isLlmModel && (
+                {!isLlmModel && animaCache && (
+                  <p className="pt-2 text-xs text-gray-400">Anima 학습 가속에서 텍스트와 LLM Adapter 최종 조건을 함께 캐시합니다.</p>
+                )}
+                {!isLlmModel && !animaCache && (
                   <FormGroup label="Text Encoder Optimizations" className="pt-2">
                     {!disableSections.includes('train.unload_text_encoder') && (
                       <Checkbox
@@ -1247,6 +1252,10 @@ export default function SimpleJob({
             </div>
           </Card>
         </div>
+        <AnimaOptimizations
+          processConfig={jobConfig.config.process[0]}
+          onChange={value => setJobConfig(value, 'config.process[0].train.anima_optimizations')}
+        />
         <AnimaLoop
           processConfig={jobConfig.config.process[0]}
           onChange={value => setJobConfig(value, 'config.process[0].train.anima_loop')}

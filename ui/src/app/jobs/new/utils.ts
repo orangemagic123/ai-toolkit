@@ -67,8 +67,12 @@ export const handleModelArchChange = (
 
   // set new model
   setJobConfig(newArchName, 'config.process[0].model.arch');
+  if (animaDepth(newArchName) === 40 && jobConfig.config.process[0].train.anima_optimizations?.fold_mode) {
+    setJobConfig('off', 'config.process[0].train.anima_optimizations.fold_mode');
+  }
   if (animaDepth(currentArchName) && !animaDepth(newArchName)) {
     setJobConfig(undefined, 'config.process[0].train.anima_loop');
+    setJobConfig(undefined, 'config.process[0].train.anima_optimizations');
     const network = jobConfig.config.process[0].network;
     if (network?.type === 'topklora' || network?.topk_lora != null) {
       const next = { ...network };

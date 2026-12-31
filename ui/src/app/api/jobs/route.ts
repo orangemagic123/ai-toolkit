@@ -3,6 +3,7 @@ import prisma from '@/server/prisma';
 import { isMac } from '@/helpers/basic';
 import { cached } from '@/server/apiCache';
 import { animaLoopError } from '@/utils/animaLoop';
+import { animaOptimizationError } from '@/utils/animaOptimizations';
 import { topkError } from '@/utils/topkLora';
 
 export async function GET(request: Request) {
@@ -63,7 +64,8 @@ export async function POST(request: Request) {
     const { id, name, job_config } = body;
     const processes = job_config?.config?.process;
     if (Array.isArray(processes)) {
-      const error = processes.map(topkError).find(Boolean) || processes.map(animaLoopError).find(Boolean);
+      const error = processes.map(topkError).find(Boolean) || processes.map(animaLoopError).find(Boolean)
+        || processes.map(animaOptimizationError).find(Boolean);
       if (error) return NextResponse.json({ error }, { status: 400 });
     }
     let gpu_ids: string = body.gpu_ids;

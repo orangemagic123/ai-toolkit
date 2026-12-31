@@ -239,10 +239,10 @@ def _get_caption_tag_groups(caption: str, secondary_separator: Optional[str] = N
     return groups
 
 
-def shuffle_caption_tags(caption: str, secondary_separator: Optional[str] = None) -> str:
+def shuffle_caption_tags(caption: str, secondary_separator: Optional[str] = None, *, rng=None) -> str:
     """Shuffle comma-separated tags or secondary-separated tag groups."""
     groups = _get_caption_tag_groups(caption, secondary_separator)
-    random.shuffle(groups)
+    (rng or random).shuffle(groups)
     return ', '.join(groups)
 
 
@@ -251,6 +251,7 @@ def drop_caption_tags(
     dropout_rate: float,
     keep_tokens: int = 0,
     secondary_separator: Optional[str] = None,
+    *, rng=None,
 ) -> str:
     """Randomly drop tags or secondary-separated tag groups."""
     groups = _get_caption_tag_groups(caption, secondary_separator)
@@ -258,7 +259,7 @@ def drop_caption_tags(
     for index, group in enumerate(groups):
         if index < keep_tokens:
             kept_groups.append(group)
-        elif dropout_rate < 1.0 and random.random() > dropout_rate:
+        elif dropout_rate < 1.0 and (rng or random).random() > dropout_rate:
             kept_groups.append(group)
     return ', '.join(kept_groups)
 

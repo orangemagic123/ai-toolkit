@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -15,15 +16,24 @@ def _file_digest(path, size, mtime_ns, ctime_ns):
     return digest.hexdigest()
 
 
-def source_identity(path):
+def source_identity(path, *, refresh=False):
     """Hash media contents once per file version, including control-image lists."""
     if path is None:
         return None
     if isinstance(path, (list, tuple)):
-        return [source_identity(item) for item in path]
+        return [source_identity(item, refresh=refresh) for item in path]
     path = Path(path).expanduser().resolve()
     stat = path.stat()
-    return _file_digest(str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    key = (str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    digest = _file_digest(*key)
+    # Windows ctime is creation time. An in-place replacement with a preserved
+    # mtime can reuse the entire key, even after an explicit recheck.
+    if refresh and os.name == "nt":
+        current = _file_digest.__wrapped__(*key)
+        if current != digest:
+            _file_digest.cache_clear()
+            return current
+    return digest
 
 
 def _json_value(value):
@@ -97,4 +107,12 @@ def encoder_cache_identity(sd, kind):
         "components": {name: _component_identity(getattr(sd, name, None)) for name in components},
         "padding_side": getattr(sd, "te_padding_side", None) if kind == "text" else None,
     }
+    if kind == "text" and getattr(sd, "cache_conditioning", False):
+        identity["anima_conditioning_v1"] = {
+            "adapter": _component_identity(sd.trainable_model.text_conditioner),
+            "dtype": str(sd.torch_dtype),
+            "quantize": config.quantize,
+            "max_length": sd.max_sequence_length,
+            "cache_batch_size": sd.anima_options.cache_batch_size,
+        }
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()

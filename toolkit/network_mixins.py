@@ -912,6 +912,9 @@ class ToolkitNetworkMixin:
         self.load_state_dict(load_sd, False)
         if topk_info is not None:
             self.topk_k = topk_info["k"]
+            schedule = getattr(self, "_anima_topk_schedule", None)
+            if schedule is not None:
+                schedule.update(self.topk_k)
         if self.peft_format:
             self._log_lora_scales("Loaded")
         self._warn_on_unnormalized_nora_load(load_sd)

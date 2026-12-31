@@ -637,12 +637,12 @@ def test_anima_transformer_quantizes_blocks_one_at_a_time(monkeypatch):
     assert not any(call.startswith("quantize_model(") for call in calls)
 
 
-def test_anima_prediction_uses_prepared_model_forward():
-    method = source_object(
-        ANIMA, "AnimaModel", "get_noise_prediction", torch=torch, nullcontext=nullcontext
-    )
+@pytest.mark.parametrize("accelerated,mask_size", [(False, 32), (True, 2)])
+def test_anima_prediction_uses_prepared_model_forward(accelerated, mask_size):
+    method = source_object(ANIMA, "AnimaModel", "get_noise_prediction", torch=torch, nullcontext=nullcontext)
     prepared_forward = Mock(side_effect=lambda **kwargs: (kwargs["hidden_states"] * 2,))
     process = SimpleNamespace(
+        anima_options=SimpleNamespace(enabled=True) if accelerated else None,
         trainable_model=SimpleNamespace(transformer=SimpleNamespace(device=torch.device("cpu"))),
         model=prepared_forward, device_torch=torch.device("cpu"), torch_dtype=torch.float32,
         noise_scheduler=SimpleNamespace(config=SimpleNamespace(num_train_timesteps=1000)),
@@ -652,3 +652,6 @@ def test_anima_prediction_uses_prepared_model_forward():
     result = method(process, latent, torch.tensor([500.]), None)
     torch.testing.assert_close(result, latent * 2)
     prepared_forward.assert_called_once()
+    mask = prepared_forward.call_args.kwargs["padding_mask"]
+    assert mask.shape == (1, 1, mask_size, mask_size)
+    assert torch.count_nonzero(mask) == 0

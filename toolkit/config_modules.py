@@ -439,6 +439,7 @@ class TrainConfig:
     def __init__(self, **kwargs):
         self.noise_scheduler = kwargs.get('noise_scheduler', 'ddpm')
         self.anima_loop = kwargs.get('anima_loop')
+        self.anima_optimizations = kwargs.get('anima_optimizations')
         self.content_or_style: ContentOrStyleType = kwargs.get('content_or_style', 'balanced')
         self.content_or_style_reg: ContentOrStyleType = kwargs.get('content_or_style', 'balanced')
         self.steps: int = kwargs.get('steps', 1000)
@@ -1193,7 +1194,8 @@ class DatasetConfig:
         self.cache_clip_vision_to_disk: bool = kwargs.get('cache_clip_vision_to_disk', False)
         self.cache_text_embeddings: bool = kwargs.get('cache_text_embeddings', False)
         self.load_image_when_caching_latents: bool = kwargs.get('load_image_when_caching_latents', False)
-        if self.caption_format == 'moss_json' and self.cache_text_embeddings and (
+        self.anima_caption_variants = kwargs.get('_anima_caption_variants', 0)
+        if self.caption_format == 'moss_json' and self.cache_text_embeddings and not self.anima_caption_variants and (
             self.shuffle_caption or self.token_dropout_rate > 0 or self.random_triggers
         ):
             raise ValueError(

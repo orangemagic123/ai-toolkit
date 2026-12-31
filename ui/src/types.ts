@@ -217,7 +217,27 @@ export interface AnimaLoopConfig {
   apply_to_samples: boolean;
 }
 
+export interface AnimaOptimizationConfig {
+  enabled: boolean;
+  attention: 'auto' | 'native' | 'flash' | 'cudnn';
+  fuse_qkv: boolean;
+  dynamic_sequence: boolean;
+  fast_lokr: boolean;
+  cache_conditioning: boolean;
+  cache_batch_size: number;
+  caption_variants: number;
+  rs_memory: boolean;
+  rs_replay: boolean;
+  rs_reserve_mib: number;
+  rs_lora: boolean;
+  rs_norm: boolean;
+  fold_mode: 'off' | 'fold' | 'route';
+  fold_dense_tail: number;
+  fold_direct: boolean;
+}
+
 export interface TrainConfig {
+  anima_optimizations?: Partial<AnimaOptimizationConfig>;
   anima_loop?: AnimaLoopConfig;
   merge_network_on_save?: boolean;
   min_denoising_steps?: number;
