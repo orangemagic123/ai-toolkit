@@ -165,7 +165,7 @@ export const migrateJobConfig = (jobConfig: JobConfig): JobConfig => {
       network.type = 'lora';
     }
     if (network.use_dora === undefined) {
-      network.use_dora = legacyDora;
+      network.use_dora = network.weight_decompose ?? network.dora_wd ?? legacyDora;
     }
   }
 

@@ -2,6 +2,7 @@
 # Adapted from RS Anima boost routing.py for ai-toolkit. See NOTICE.
 """Plan ordinary autograd vs. checkpoint replay outside compiled Cosmos blocks."""
 from functools import lru_cache
+from typing import NamedTuple
 
 import torch
 
@@ -28,8 +29,41 @@ def memory_budget(device):
     )
 
 
+class LoKrCost(NamedTuple):
+    per_block: int
+    workspace: int
+
+
+def lokr_cost(blocks, layers):
+    """Budget actual selected DoRA weights, including partially optimized blocks.
+
+    An ordinary projection saves an FP32 direction and a BF16 effective
+    weight. A compact projection retains row statistics and references to
+    existing parameters. Factorized LoKr also retains its small products.
+    """
+    costs = {}
+    largest = gradients = 0
+    for adapter in layers:
+        layer = adapter.org_module[0]
+        weight = layer.weight
+        largest = max(largest, weight.numel())
+        gradients += sum(p.numel() * p.element_size() for p in adapter.parameters() if p.requires_grad)
+        saved = 12 * weight.shape[0]  # FP32 row statistics and gains
+        if getattr(adapter, "_anima_rs_dora", None) is None:
+            saved += (4 + weight.element_size()) * weight.numel()
+        if not adapter.use_w1:
+            saved += 4 * adapter.lokr_w1_a.shape[0] * adapter.lokr_w1_b.shape[1]
+        if not adapter.use_w2:
+            saved += 4 * adapter.lokr_w2_a.shape[0] * adapter.lokr_w2_b.shape[1]
+        costs[layer] = saved
+    # Do not assume every block has the same layer filters. Allow space for
+    # one replay, transient dense products/gradients and cleared grad buffers.
+    per_block = max(sum(costs.get(m, 0) for m in b.modules()) for b in blocks)
+    return LoKrCost(per_block, per_block + 16 * largest + gradients)
+
+
 def plan_counts(free, reserve_mib, batch, tokens, context, width, depth, rank, *,
-                compact=False, minimum=0, cache=False):
+                compact=False, minimum=0, cache=False, lokr=None):
     """Conservative BF16 cost model calibrated on Cosmos, including trainable AdaLN.
 
     Count only *additional* bytes relative to checkpointing every block. Each
@@ -44,6 +78,9 @@ def plan_counts(free, reserve_mib, batch, tokens, context, width, depth, rank, *
     # 4D GELU outputs are regenerated in the compact MLP. The attention and
     # residual tensors still need a full per-layer allowance.
     per_block = (23 if compact else 27) * image + 4 * text + 2 * batch * (8 * tokens + 2 * context) * rank
+    if lokr is not None:
+        spare -= lokr.workspace
+        per_block += lokr.per_block
     if not cache:
         return max(minimum, min(depth, spare // per_block)), 0
     # Keep one checkpoint-local self-attention result and its log-sum-exp
@@ -67,13 +104,16 @@ def extra_direct(depth, percent, affordable):
 
 class AdaptiveCheckpoints:
     """An instance belongs to a single transformer, never to an optimizer or a file."""
-    def __init__(self, transformer, control, reserve_mib, rank, compact, log, replay=None):
+    def __init__(self, transformer, control, reserve_mib, rank, compact, log, replay=None, *,
+                 lokr=None, warmup=1):
         self.blocks = transformer.transformer_blocks  # live list, including after block compilation
         self.original = transformer._gradient_checkpointing_func
         self.control = control
         self.reserve_mib = reserve_mib
         self.rank = rank
         self.compact = compact
+        self.lokr = lokr
+        self.warmup = warmup
         self.log = log
         self.replay = replay
         self.cached = frozenset()
@@ -101,8 +141,10 @@ class AdaptiveCheckpoints:
                 or (len(args) > 6 and args[6] is not None)):
             return
         if not self.warmed:
-            # Give compilation and the initial training pass their usual budget.
-            self.warmed = True
+            # LoKr can have large optimizer states. Leave the first accumulation
+            # window on the configured path before sampling available memory.
+            self.warmup -= 1
+            self.warmed = self.warmup <= 0
             return
         batch, tokens, width = x.shape
         depth = len(self.blocks)
@@ -123,7 +165,7 @@ class AdaptiveCheckpoints:
             free -= 512 * _MIB
         affordable, retained = plan_counts(
             free, self.reserve_mib, batch, tokens, text.shape[1], width, depth, self.rank,
-            compact=self.compact, minimum=depth - len(checked), cache=cache,
+            compact=self.compact, minimum=depth - len(checked), cache=cache, lokr=self.lokr,
         )
         if old is not None and affordable == old[0] + 1 and affordable < depth:
             affordable = old[0]  # avoid jitter at an allocator boundary

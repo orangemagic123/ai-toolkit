@@ -218,7 +218,7 @@ class ModelTest(unittest.TestCase):
             for key in ("rs_memory", "rs_lora", "rs_replay", "rs_norm"):
                 self.assertIs(getattr(opts, key), selected)
 
-    def test_only_frozen_base_lora_gets_rs(self):
+    def test_only_frozen_base_regular_lora_or_lokr_dora_gets_rs(self):
         from extensions_built_in.diffusion_models.anima.optimizations import AnimaAttention
         with torch.device("meta"):
             block = CosmosTransformerBlock(16, 128, 1024).to(torch.bfloat16).requires_grad_(False)
@@ -251,6 +251,12 @@ class ModelTest(unittest.TestCase):
             with patch.object(net, "topk_lora", object(), create=True):
                 self.assertIn("regular LoRA", reason())
             net = Adapters(model(), "lokr_dora", "cpu")
+            self.assertIsNone(reason())
+            with patch.object(net, "topk_lora", object(), create=True):
+                self.assertIn("regular LoRA", reason())
+            net.unet_loras.append(Adapters(model(), "lora", "cpu").unet_loras[0])
+            self.assertIn("regular LoRA", reason())
+            net = Adapters(model(), "lokr", "cpu")
             self.assertIn("regular LoRA", reason())
 
     def test_replay_compile_failure_does_not_hide_real_execution_errors(self):

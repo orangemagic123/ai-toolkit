@@ -28,10 +28,16 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
   else if (tail && totalSteps === null) schedule = '에포크를 스텝으로 환산한 뒤 마지막 구간에 전체 토큰을 사용합니다.';
   else if (tail && totalSteps !== null)
     schedule = `총 ${totalSteps}스텝 중 처음 ${totalSteps - tail}스텝은 축소하고, 마지막 ${tail}스텝은 전체 토큰을 사용합니다.`;
+  const lokr = net?.type?.toLowerCase() === 'lokr';
+  const lokrDora = lokr && !!net?.use_dora && !net?.topk_lora;
+  const regularLora = net?.type?.toLowerCase() === 'lora' && !net.use_dora && !net.topk_lora &&
+    (net.linear ?? 4) <= 256 && net.nora !== 'continuous';
   const rsUnsupported = animaDepth(model.arch) !== 28 || proc.train.anima_loop?.enabled ||
-    !net || net.type?.toLowerCase() !== 'lora' || net.use_dora || net.topk_lora ||
-    net.linear > 256 || net.nora === 'continuous' || proc.train.train_text_encoder ||
-    (proc.train.dtype && proc.train.dtype !== 'bf16');
+    !(regularLora || lokrDora) || proc.train.train_text_encoder || proc.train.train_unet === false ||
+    (proc.train.dtype && !['bf16', 'bfloat16'].includes(proc.train.dtype));
+  const replayCompile = model.compile && model.block_compile && cfg.dynamic_sequence &&
+    model.compile_dynamic !== false && (model.compile_mode ?? 'default') === 'default';
+  const allRS = cfg.rs_memory && cfg.rs_replay && cfg.rs_lora && cfg.rs_norm;
   return (
     <Card title="Anima · 학습 가속" toggled={cfg.enabled} onToggle={enabled => update({ enabled })}>
       <div className="grid gap-3 py-2 text-sm text-gray-200 md:grid-cols-2">
@@ -62,7 +68,18 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
           ))}
         </div>
         <fieldset className="flex flex-col gap-2 border-t border-gray-700 pt-3 md:col-span-2">
-          <legend className="pr-3 text-sm font-medium">RS 가속 · Anima Base LoRA</legend>
+          <legend className="pr-3 text-sm font-medium">
+            RS 가속 · Anima Base{lokrDora ? ' · LoKr + DoRA' : regularLora ? ' · LoRA' : ''}
+          </legend>
+          {!rsUnsupported && (
+            <button
+              type="button" name="rs_all"
+              className="self-start rounded border border-gray-600 px-3 py-1 text-xs hover:bg-gray-800"
+              onClick={() => update({ rs_memory: !allRS, rs_replay: !allRS, rs_lora: !allRS, rs_norm: !allRS })}
+            >
+              {allRS ? 'RS 4종 끄기' : 'RS 4종 켜기'}
+            </button>
+          )}
           <label className="flex items-center gap-2">
             <input type="checkbox" name="rs_memory" checked={cfg.rs_memory} onChange={e => update({ rs_memory: e.target.checked })} />
             여유 VRAM에 맞춰 블록 재계산 줄이기
@@ -76,7 +93,8 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
                   onChange={e => update({ rs_reserve_mib: Number(e.target.value) })} />
               </label>
               <p className="text-xs leading-5 text-gray-400">
-                첫 순전파는 기존 설정을 사용합니다. 이후 버킷과 배치별로 메모리가 남으면
+                {lokrDora ? '첫 기울기 누적 구간은 기존 설정을 사용합니다. ' : '첫 순전파는 기존 설정을 사용합니다. '}
+                이후 버킷과 배치별로 메모리가 남으면
                 설정한 비율보다 적은 블록을 재계산합니다. 메모리가 빠듯하면 여유량을 높이세요.
               </p>
               {(proc.train.gradient_checkpointing === false || cfg.attention === 'native') && (
@@ -86,21 +104,26 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
                 <input type="checkbox" name="rs_replay" checked={cfg.rs_replay} onChange={e => update({ rs_replay: e.target.checked })} />
                 체크포인트에서 셀프 어텐션 결과 재사용
               </label>
-              <p className="text-xs leading-5 text-gray-400">
-                기본 모드의 동적 블록 컴파일과 LoRA 드롭아웃 0이 필요합니다. 첫 컴파일 시간이 늘어날 수 있습니다.
+              <p className={`text-xs leading-5 ${cfg.rs_replay && !replayCompile ? 'text-amber-300' : 'text-gray-400'}`}>
+                {cfg.rs_replay && !replayCompile && '현재 설정에서는 셀프 어텐션 재사용을 건너뜁니다. '}
+                기본 모드의 동적 블록 컴파일과 어댑터 드롭아웃 0이 필요합니다. 첫 컴파일 시간이 늘어날 수 있습니다.
               </p>
             </>
           )}
           <label className="flex items-center gap-2">
             <input type="checkbox" name="rs_lora" checked={cfg.rs_lora} onChange={e => update({ rs_lora: e.target.checked })} />
-            LoRA 중간값 절약 · 지원 시 Triton으로 MLP 연산 통합
+            {lokrDora ? 'LoKr + DoRA 중간값 절약 · 역전파 때 가중치와 GELU 출력 복원'
+              : regularLora ? 'LoRA 중간값 절약 · 지원 시 Triton으로 MLP 연산 통합' : '어댑터 중간값 절약'}
           </label>
           <label className="flex items-center gap-2">
             <input type="checkbox" name="rs_norm" checked={cfg.rs_norm} onChange={e => update({ rs_norm: e.target.checked })} />
             Q/K 정규화와 RoPE 통합 · Triton
           </label>
           <p className="text-xs leading-5 text-gray-400">
-            28블록 Anima Base · BF16 일반 LoRA 전용입니다. 지원하지 않는 구성은 기존 경로를 유지합니다.
+            {lokrDora
+              ? '선택한 레이어의 크기로 VRAM을 계산합니다. Full LoKr는 검사 통과 시 Triton으로 역전파 연산을 통합하고, 분해형은 PyTorch로 중간값을 복원합니다.'
+              : '28블록 Anima Base · BF16 일반 LoRA 또는 LoKr + DoRA에서 사용할 수 있습니다.'}
+            {lokr && !net?.use_dora && !net?.topk_lora && ' Target에서 Use DoRA를 켜세요.'}
           </p>
           {(cfg.rs_lora || cfg.rs_memory || cfg.rs_norm) && rsUnsupported && (
             <p className="text-xs text-amber-300">현재 모델, 어댑터 또는 Anima Loop 설정에서는 RS 가속을 건너뜁니다.</p>
