@@ -442,6 +442,9 @@ class LokrModule(ToolkitModuleMixin, nn.Module):
         return F.linear(x.to(base.dtype), weight).to(x.dtype)
 
     def _call_forward(self, x):
+        compact = getattr(self, "_anima_rs_dora", None)
+        if compact is not None and self.training and torch.is_grad_enabled():
+            return compact(self, x)
         if getattr(self, "_anima_full_dora", False) and torch.is_grad_enabled():
             return self._anima_dora_linear(x)
         if self._fast_linear and not self.weight_decompose:

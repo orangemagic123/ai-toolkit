@@ -22,7 +22,7 @@ class Adapters:
     is_active = True
     _multiplier = 1.0
 
-    def __init__(self, block, kind, device):
+    def __init__(self, block, kind, device, *, lokr_factor=4):
         self.network_type = kind
         self.torch_multiplier = torch.ones(1, device=device)
         self.unet_loras = torch.nn.ModuleList()
@@ -34,7 +34,7 @@ class Adapters:
                 torch.nn.init.normal_(adapter.lora_up.weight, std=0.001)
             else:
                 adapter = LokrModule(name, layer, lora_dim=100000, alpha=32, network=self,
-                                     factor=4, weight_decompose=kind == "lokr_dora")
+                                     factor=lokr_factor, weight_decompose=kind == "lokr_dora")
                 torch.nn.init.normal_(adapter.lokr_w2, std=0.001)
             adapter.apply_to()
             self.unet_loras.append(adapter)
@@ -44,21 +44,26 @@ class Adapters:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adapter", choices=["lora", "lokr", "lokr_dora"], default="lora")
+    parser.add_argument("--lokr-factor", type=int, default=4,
+                        help="LoKr factor, use -1 for the GUI's Auto setting")
     parser.add_argument("--attention", choices=["native", "auto", "flash", "cudnn"], default="auto")
     parser.add_argument("--compile", action="store_true", help="also compare both torch.compile paths")
     parser.add_argument("--checkpoint", action="store_true")
     parser.add_argument("--rs", action="store_true",
-                        help="also check RS MLP and Q/K kernels for BF16 LoRA on a single block")
+                        help="check RS projections and Q/K kernels for BF16 LoRA or LoKr + DoRA")
     parser.add_argument("--no-fusion", action="store_true")
     parser.add_argument("--resolution", type=int, nargs="+", default=[1024])
     parser.add_argument("--steps", type=int, default=10)
     args = parser.parse_args()
     if args.steps < 1 or any(r < 32 or r % 16 for r in args.resolution):
         parser.error("steps must be positive, resolutions must be multiples of 16 (>=32)")
+    if args.lokr_factor < 1 and args.lokr_factor != -1:
+        parser.error("--lokr-factor must be positive or -1 for automatic factorization")
     if not torch.cuda.is_available():
         parser.error("a CUDA GPU is required")
-    if args.rs and (args.adapter != "lora" or not torch.version.cuda or not torch.cuda.is_bf16_supported()):
-        parser.error("--rs requires NVIDIA BF16 and --adapter lora")
+    if args.rs and (args.adapter not in ("lora", "lokr_dora")
+                    or not torch.version.cuda or not torch.cuda.is_bf16_supported()):
+        parser.error("--rs requires NVIDIA BF16 and --adapter lora or lokr_dora")
     if args.compile:
         from torch.utils._triton import has_triton
         if not has_triton():
@@ -68,7 +73,7 @@ def main():
     dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     print(torch.cuda.get_device_name(), torch.__version__, torch.version.cuda, dtype, vars(args), flush=True)
     block = CosmosTransformerBlock(16, 128, 1024).requires_grad_(False).to(dtype=dtype)
-    net = Adapters(block, args.adapter, device)
+    net = Adapters(block, args.adapter, device, lokr_factor=args.lokr_factor)
     block.to(device)
     options = AnimaOptions(enabled=True, attention=args.attention, fuse_qkv=not args.no_fusion)
     model = SimpleNamespace(layer_offloading=False, quantize=False, low_vram=False,
@@ -150,7 +155,8 @@ def main():
     if args.rs:
         from extensions_built_in.diffusion_models.anima.rs import install_kernels
         print("RS single-block check. Adaptive scheduling and full trainer overhead are excluded.")
-        install_kernels(transformer, AnimaOptions(enabled=True, rs_lora=True, rs_norm=True), device, print)
+        install_kernels(transformer, AnimaOptions(enabled=True, rs_lora=True, rs_norm=True),
+                        device, print, network=net)
         for resolution in args.resolution:
             measure("rs-eager", block, resolution)
         if args.compile:

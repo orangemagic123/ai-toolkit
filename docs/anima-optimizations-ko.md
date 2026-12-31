@@ -24,7 +24,7 @@ python3 -m manager launch
 
 설치에는 인터넷 연결이 필요하다. 모델 접근 권한은 기존 Hugging Face 설정을 따른다. UI는 인스턴스의 보안 접속 경로로 8675 포트에 연결한다. 설치 방법은 [Manager 안내](../manager/README.md)에서 확인할 수 있다.
 
-기본 가속과 함께 쓸 수 있는 옵션은 [Anima Base LoRA의 RS 가속](./anima-rs-ko.md)과 [이미지 토큰 축소 GUI](./anima-fold-gui-ko.md)에 따로 정리했다. 토큰 축소는 학습 결과에 영향을 주는 실험 기능이다.
+기본 가속과 함께 쓸 수 있는 옵션은 [Anima Base의 RS 가속](./anima-rs-ko.md)과 [이미지 토큰 축소 GUI](./anima-fold-gui-ko.md)에 따로 정리했다. 토큰 축소는 학습 결과에 영향을 주는 실험 기능이다.
 
 ## 가속 설정 고르기
 
@@ -70,6 +70,8 @@ anima_optimizations:
 | cache_conditioning | false | 고정된 Qwen과 LLM Adapter의 출력을 디스크에 저장한다. 어댑터 학습 전용이다. 텍스트 인코더나 conditioner 학습, 이중 캡션을 쓸 때는 끈다. |
 | cache_batch_size | 8 | 전처리에서 한 번에 계산할 캡션 수다. 1~32로 지정하며 학습 배치 크기는 유지된다. Low VRAM, 레이어 오프로딩, 왼쪽 패딩에서는 1개씩 처리한다. 전처리 중 CUDA 메모리가 부족하면 묶음을 절반으로 줄여 재시도한다. |
 | caption_variants | 4 | 최종 조건 캐시에서 셔플, 태그 드롭아웃, 랜덤 트리거를 적용한 후보를 종류와 길이별로 1~32개 준비한다. 중복된 결과는 한 번만 저장한다. |
+
+[RS 가속](./anima-rs-ko.md)은 별도로 켜는 네 가지 옵션이다. [LoKr + DoRA 설정 안내](./anima-lokr-rs-ko.md)에서 `fast_lokr`와 함께 사용하는 방법을 확인할 수 있다.
 
 ### 캐시와 호환성
 

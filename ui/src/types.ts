@@ -102,6 +102,9 @@ export interface NetworkConfig {
   topk_lora?: Partial<TopKLoRAConfig>;
   all_layers?: boolean;
   use_dora?: boolean;
+  // Legacy aliases accepted by NetworkConfig when importing saved jobs.
+  weight_decompose?: boolean;
+  dora_wd?: boolean;
   nora?: 'off' | 'init' | 'continuous';
   linear: number;
   alpha?: number;

@@ -97,6 +97,11 @@ class CompactFeedForward:
                 or any(m._forward_hooks or m._forward_pre_hooks or m._backward_hooks
                        or hasattr(m, "_hf_hook") or hasattr(m, "_memory_manager") for m in ff.net)):
             return None
+        # LoKr + DoRA owns its entire projection, so it cannot use the
+        # additive LoRA / packed QKV path. Only accept a qualified Linear.
+        adapter = getattr(output.forward, "__self__", None)
+        if getattr(adapter, "_anima_rs_dora", None) is not None:
+            return cls(ff, adapter)
         adapter = _projection_adapter(output)
         return cls(ff, adapter) if _plain(adapter) else None
 
@@ -107,6 +112,9 @@ class CompactFeedForward:
                 or not adapter.training or not _active(net, hidden_states.size(0))
                 or self.output.weight.requires_grad or hidden_states.dtype != self.output.weight.dtype):
             return self.original(hidden_states, *args, **kwargs)
+        compact = getattr(adapter, "_anima_rs_dora", None)
+        if compact is not None:
+            return compact(adapter, self.project(hidden_states), gelu=True)
         # Only the two width-8192 products warrant a separate Triton dispatch.
         # Narrow products remain native PyTorch operations.
         fused = (self.first is not None and self.first.training and not self.project.weight.requires_grad
