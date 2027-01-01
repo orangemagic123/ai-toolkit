@@ -71,7 +71,7 @@ anima_optimizations:
 | cache_batch_size | 8 | 전처리에서 한 번에 계산할 캡션 수다. 1~32로 지정하며 학습 배치 크기는 유지된다. Low VRAM, 레이어 오프로딩, 왼쪽 패딩에서는 1개씩 처리한다. 전처리 중 CUDA 메모리가 부족하면 묶음을 절반으로 줄여 재시도한다. |
 | caption_variants | 4 | 최종 조건 캐시에서 셔플, 태그 드롭아웃, 랜덤 트리거를 적용한 후보를 종류와 길이별로 1~32개 준비한다. 중복된 결과는 한 번만 저장한다. |
 
-[RS 가속](./anima-rs-ko.md)은 별도로 켜는 네 가지 옵션이다. [LoKr + DoRA 설정 안내](./anima-lokr-rs-ko.md)에서 `fast_lokr`와 함께 사용하는 방법을 확인할 수 있다. [TopKLoRA 가속 안내](./anima-topk-rs-ko.md)에 단독형과 LoKr + DoRA 혼합형의 GUI 설정, Loop 설정과 로그 예시가 있다.
+[RS 가속](./anima-rs-ko.md)은 별도로 켜는 네 가지 옵션이다. Anima Base에서 [이미지 토큰 축소와 Loop](./anima-fold-gui-ko.md)를 함께 사용할 수 있다. [LoKr + DoRA 설정 안내](./anima-lokr-rs-ko.md)에서 `fast_lokr`와 함께 사용하는 방법을 확인할 수 있다. [TopKLoRA 가속 안내](./anima-topk-rs-ko.md)에 단독형과 LoKr + DoRA 혼합형의 GUI 설정, Loop 설정과 로그 예시가 있다.
 
 ### 캐시와 호환성
 

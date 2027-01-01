@@ -14,6 +14,7 @@ from torch.utils.checkpoint import checkpoint
 from extensions_built_in.diffusion_models.anima.optimizations import install, mark_sequence
 from toolkit.anima_options import AnimaOptions
 from toolkit.lora_special import LoRAModule, TopKLoRAModule
+from toolkit.models.DoRA import DoRAModule
 from toolkit.models.lokr import LokrModule
 from toolkit.topk_lora import TopKConfig
 
@@ -28,7 +29,7 @@ class Adapters:
 
     def __init__(self, block, kind, device, *, lokr_factor=4, topk_target="cross_v"):
         self.network_type = "lokr" if kind == "lokr_dora_topklora" else kind
-        self.use_dora = kind in ("lokr_dora", "lokr_dora_topklora")
+        self.use_dora = kind in ("dora", "lokr_dora", "lokr_dora_topklora")
         self.topk_lora = TopKConfig.parse({"target": topk_target}) if kind in TOPK_ADAPTERS else None
         if self.topk_lora:
             # Use the final K for every timed step, including the reference.
@@ -44,8 +45,9 @@ class Adapters:
                 torch.nn.init.normal_(adapter.lora_up.weight, std=0.001)
             elif kind == "topklora":
                 continue
-            elif kind == "lora":
-                adapter = LoRAModule(name, layer, lora_dim=32, alpha=32, network=self)
+            elif kind in ("lora", "dora"):
+                module = DoRAModule if self.use_dora else LoRAModule
+                adapter = module(name, layer, lora_dim=32, alpha=32, network=self)
                 torch.nn.init.normal_(adapter.lora_up.weight, std=0.001)
             else:
                 adapter = LokrModule(name, layer, lora_dim=100000, alpha=32, network=self,
@@ -58,7 +60,7 @@ class Adapters:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--adapter", choices=["lora", "lokr", "lokr_dora", *TOPK_ADAPTERS], default="lora")
+    parser.add_argument("--adapter", choices=["lora", "lokr", "dora", "lokr_dora", *TOPK_ADAPTERS], default="lora")
     parser.add_argument("--topk-target", choices=["cross_v", "cross_kv", "cross_attention",
                                                   "attention", "attn_mlp", "all_linear"],
                         help="TopKLoRA target (default cross_v, rank 128, K 16, STE)")
@@ -68,7 +70,7 @@ def main():
     parser.add_argument("--compile", action="store_true", help="also compare both torch.compile paths")
     parser.add_argument("--checkpoint", action="store_true")
     parser.add_argument("--rs", action="store_true",
-                        help="check RS projections and Q/K kernels for BF16 LoRA, LoKr + DoRA and TopKLoRA")
+                        help="check RS projections and Q/K kernels for BF16 LoRA, LoKr, DoRA and TopKLoRA")
     parser.add_argument("--no-fusion", action="store_true")
     parser.add_argument("--resolution", type=int, nargs="+", default=[1024])
     parser.add_argument("--steps", type=int, default=10)
@@ -83,9 +85,8 @@ def main():
         parser.error("all_linear requires standalone TopKLoRA")
     if not torch.cuda.is_available():
         parser.error("a CUDA GPU is required")
-    if args.rs and (args.adapter not in ("lora", "lokr_dora", *TOPK_ADAPTERS)
-                    or not torch.version.cuda or not torch.cuda.is_bf16_supported()):
-        parser.error("--rs requires NVIDIA BF16 and LoRA, LoKr + DoRA, TopKLoRA or LoKr + DoRA + TopKLoRA")
+    if args.rs and (not torch.version.cuda or not torch.cuda.is_bf16_supported()):
+        parser.error("--rs requires NVIDIA BF16")
     if args.compile:
         from torch.utils._triton import has_triton
         if not has_triton():

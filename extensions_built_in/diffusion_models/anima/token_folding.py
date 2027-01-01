@@ -7,6 +7,8 @@ from contextlib import contextmanager
 
 import torch
 
+from .training_loop import _Reuse
+
 
 def check_transformer(transformer):
     if (len(transformer.transformer_blocks) != 28
@@ -43,55 +45,110 @@ def _unfold(x, high, low, h, w):
     return (high.reshape(b, h // 2, 2, w // 2, 2, d) + delta).reshape_as(high)
 
 
+# Two outer full-grid pairs, six intermediate blocks and 18 coarse blocks.
+_LEVELS = (0,) * 2 + (1,) * 2 + (2,) * 18 + (1,) * 4 + (0,) * 2
+
+
 class _ReducedForward:
-    """Own the two skip connections for just one forward, outside compiled blocks."""
-    def __init__(self, blocks, h, w, rng, checkpoint):
+    """Own one prediction's grids. Only the final per-visit call is checkpointed."""
+
+    def __init__(self, blocks, h, w, rng, checkpoint, planner=None):
         self.blocks = blocks
-        self.h, self.w = h, w
+        self.grids = ((h, w), ((h + 1) // 2, (w + 1) // 2))
+        first = h * w
+        if rng is None:
+            sizes = (first, self.grids[1][0] * self.grids[1][1], ((h + 3) // 4) * ((w + 3) // 4))
+        else:
+            sizes = (first, (first + 3) // 4, (first + 15) // 16)
+        self.visits = tuple(b.visit_indices(i) if isinstance(b, _Reuse) else (i,)
+                            for i, b in enumerate(blocks))
+        self.lengths = tuple(tuple(sizes[_LEVELS[j]] for j in group) for group in self.visits)
         self.rng = rng
+        self.routes = {}
+        self.phases = {}
+        self.stack = ()
+        self.index = self.ordinal = 0
         self.checkpoint = checkpoint
-        self.index = 0
-        self.stack = []
-        self.rope = None
+        self.planner = planner
+        self.dispatch = None
+
+    def _move(self, state, target):
+        # A repeated Range can cross either boundary in either direction.
+        # Reuse positions and RoPE, but rebuild the skips from the new input.
+        x, *stack = state
+        while len(stack) // 2 > target:
+            low, high = stack.pop(), stack.pop()
+            level = len(stack) // 2
+            if self.rng is None:
+                x = _unfold(x, high, low, *self.grids[level])
+            else:
+                x = high.index_copy(1, self.routes[level], x)
+        while len(stack) // 2 < target:
+            level = len(stack) // 2
+            high = x
+            if self.rng is None:
+                if level + 1 in self.phases:
+                    x = _pool(high, *self.grids[level])
+                else:
+                    x, self.phases[level + 1] = _fold(high, self.phases[level], *self.grids[level])
+                stack.extend((high, x))
+            else:
+                if level not in self.routes:
+                    size = high.shape[1]
+                    order = torch.randperm(size, device=x.device, generator=self.rng)
+                    indices = self.routes[level] = order[:(size + 3) // 4].sort().values
+                    self.phases[level + 1] = tuple(t.index_select(0, indices) for t in self.phases[level])
+                x = high.index_select(1, self.routes[level])
+                stack.extend((high, None))
+        return (x, *stack)
 
     def __call__(self, block, x, text, timestep, temb, rope, *rest):
         i = self.index
         if i >= len(self.blocks) or block is not self.blocks[i]:
             raise RuntimeError("Anima Fold/Route received unexpected block order")
         self.index += 1
+        if any(t is not None for t in rest):
+            raise ValueError("Anima Fold/Route does not support extra positional, mask or ControlNet block inputs")
         if i == 0:
-            if (x.ndim != 3 or x.shape[1] != self.h * self.w
+            if (x.ndim != 3 or x.shape[1] != self.lengths[0][0]
                     or not isinstance(rope, tuple) or len(rope) != 2
                     or any(t.ndim != 2 or t.shape[0] != x.shape[1] for t in rope)
                     or timestep.ndim != 2 or temb.ndim != 2):
                 raise ValueError("Anima Fold/Route requires a single image grid and per-image timestep")
-            self.rope = rope
-        if any(t is not None for t in rest):
-            raise ValueError("Anima Fold/Route does not support extra positional, mask or ControlNet block inputs")
+            self.phases[0] = rope
+            if self.planner is not None:
+                self.dispatch = self.planner((x, text, timestep, temb, rope, *rest), self.lengths)
 
-        # 2 full -> 2 quarter -> 18 sixteenth -> 4 quarter -> 2 full.
-        if i in (2, 4):
-            high, phases, indices = x, self.rope, None
-            if self.rng is None:
-                x, self.rope = _fold(high, phases, self.h, self.w)
-            else:
-                size = x.shape[1]
-                keep = (size + 3) // 4
-                indices = torch.randperm(size, device=x.device, generator=self.rng)[:keep].sort().values
-                x = high.index_select(1, indices)
-                self.rope = tuple(t.index_select(0, indices) for t in phases)
-            self.stack.append((high, x, phases, self.h, self.w, indices))
-            self.h, self.w = (self.h + 1) // 2, (self.w + 1) // 2
-        elif i in (22, 26):
-            high, low, self.rope, self.h, self.w, indices = self.stack.pop()
-            if indices is None:
-                x = _unfold(x, high, low, self.h, self.w)
-            else:
-                x = high.index_copy(1, indices, x)
-        args = (x, text, timestep, temb, self.rope, *rest)
-        if self.checkpoint is not None:
-            return self.checkpoint(block, *args)
-        return block(*args)
+        # Layer lerp needs the input and output at the same resolution.
+        state = self._move((x, *self.stack), _LEVELS[i])
+        checkpoint = self.checkpoint
+        if self.dispatch is None and hasattr(checkpoint, "for_slot"):
+            checkpoint = checkpoint.for_slot(i, len(self.blocks))
+
+        def visit(fn, hidden, level):
+            args = (hidden, text, timestep, temb, self.phases[level], *rest)
+            self.ordinal += 1
+            if self.dispatch is not None:
+                return self.dispatch(self.ordinal - 1, fn, args)
+            if checkpoint is not None:
+                return checkpoint(fn, *args)
+            return fn(*args)
+
+        if isinstance(block, _Reuse) and block.opt.mode == "range":
+            positions = iter(self.visits[i])
+
+            def invoke(fn, current):
+                level = _LEVELS[next(positions)]
+                hidden, *skips = self._move(current, level)
+                return (visit(fn, hidden, level), *skips)
+
+            result = block.run(state, invoke)
+            self.stack = result[1:]
+            return result[0]
+        self.stack = state[1:]
+        if isinstance(block, _Reuse):
+            return block.run(state[0], lambda fn, hidden: visit(fn, hidden, _LEVELS[i]))
+        return visit(block, state[0], _LEVELS[i])
 
 
 class TokenFolding:
@@ -145,19 +202,21 @@ class TokenFolding:
             # Do not perturb the noise or timestep RNG or draw again on replay.
             self.rng = torch.Generator(device=latent.device).manual_seed((self.seed + self.step) % (2**64))
         h, w = latent.shape[-2:]
-        dispatch = _ReducedForward(transformer.transformer_blocks, h // 2, w // 2, self.rng,
-                                   None if self.direct else self.checkpoint)
         # Cosmos enters its per-block dispatcher only when this flag is on.
         # Restore exactly what was present, including the RS planner or no hook.
         prior = transformer.gradient_checkpointing
         had_func = "_gradient_checkpointing_func" in vars(transformer)
         original = getattr(transformer, "_gradient_checkpointing_func", None)
+        checkpoint = None if self.direct else self.checkpoint
+        planner = getattr(original, "begin_reduced", None) if checkpoint is not None else None
+        dispatch = _ReducedForward(transformer.transformer_blocks, h // 2, w // 2, self.rng,
+                                   checkpoint, planner)
         try:
             transformer.gradient_checkpointing = True
             transformer._gradient_checkpointing_func = dispatch
             yield
-            if dispatch.index != 28 or dispatch.stack:
-                raise RuntimeError("Anima Fold/Route did not traverse all 28 Cosmos blocks")
+            if dispatch.index != 28 or dispatch.stack or dispatch.ordinal != sum(map(len, dispatch.visits)):
+                raise RuntimeError("Anima Fold/Route did not traverse all 28 Cosmos blocks and scheduled visits")
         finally:
             transformer.gradient_checkpointing = prior
             if had_func:

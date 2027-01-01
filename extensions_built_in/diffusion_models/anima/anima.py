@@ -250,7 +250,7 @@ class AnimaModel(BaseModel):
         transformer = self.trainable_model.transformer
         if self.anima_options.folding:
             from .token_folding import TokenFolding
-            # Capture the user's resolution policy before RS installs its full-grid memory planner.
+            # Retain the configured checkpoint policy as a fallback for reduced steps.
             self.token_folding = TokenFolding(transformer, self.anima_options, train.steps,
                                               self.print_and_status_update)
         return install(transformer, self.anima_options, self.model_config, train, network,
@@ -532,8 +532,9 @@ class AnimaModel(BaseModel):
                 self.trainable_model.transformer, timestep, latent_model_input.shape[0],
                 scale=1000. / self.noise_scheduler.config.num_train_timesteps,
             )
-        elif getattr(self, "token_folding", None) is not None:
-            scope = self.token_folding.for_prediction(self.trainable_model.transformer, latent_model_input)
+        folding = getattr(self, "token_folding", None)
+        reduced = (folding.for_prediction(self.trainable_model.transformer, latent_model_input)
+                   if folding is not None else nullcontext())
         timestep = (timestep / self.noise_scheduler.config.num_train_timesteps).to(self.device_torch, self.torch_dtype)
         prompt_embeds = self._condition_prompt_embeds(text_embeddings, dtype=self.torch_dtype)
         # Cosmos resizes an all-zero mask back to latent size. Avoid the 256x temporary.
@@ -546,7 +547,9 @@ class AnimaModel(BaseModel):
             dtype=self.torch_dtype,
         )
 
-        with scope:
+        # Install loop slots first. The reducer resolves each individual visit
+        # on that live list and restores the dispatcher before the slots unwind.
+        with scope, reduced:
             noise_pred = self.model(
                 hidden_states=latent_model_input,
                 timestep=timestep,

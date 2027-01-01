@@ -45,7 +45,6 @@ export function animaOptimizationError(proc?: ProcessConfig): string | null {
   if (cfg.fold_mode !== 'off') {
     if (animaDepth(proc.model.arch) !== 28) return '이미지 토큰 축소는 28블록 Anima Base에서만 사용할 수 있습니다.';
     if (!proc.network || proc.train.train_unet === false) return '이미지 토큰 축소에는 DiT 어댑터 학습이 필요합니다.';
-    if (proc.train.anima_loop?.enabled) return '이미지 토큰 축소를 사용하려면 Anima Loop를 꺼 주세요.';
     if (proc.model.compile && !proc.model.block_compile)
       return '이미지 토큰 축소에는 블록 단위 컴파일을 사용하거나 Compile Model을 꺼 주세요.';
     if (proc.model.layer_offloading && (proc.model.layer_offloading_transformer_percent ?? 1) > 0)

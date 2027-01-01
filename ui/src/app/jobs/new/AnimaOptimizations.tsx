@@ -32,6 +32,8 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
   const lokr = net?.type?.toLowerCase() === 'lokr';
   const lokrDora = lokr && !!net?.use_dora;
   const topk = resolveTopK(net);
+  const dora = !topk && net?.nora !== 'continuous' && (net?.type?.toLowerCase() === 'dora' ||
+    (net?.type?.toLowerCase() === 'lora' && !!net?.use_dora));
   const validTopK = !!topk && !topkError(proc) && (net?.type === 'topklora' || lokrDora);
   const topkMlp = validTopK && (topk?.target === 'attn_mlp' || topk?.target === 'all_linear') &&
     !net?.network_kwargs?.exclude_layer_groups?.includes('mlp');
@@ -43,9 +45,15 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
   let rsAdapter = '';
   if (validTopK) rsAdapter = lokrDora ? 'LoKr + DoRA + TopKLoRA' : 'TopKLoRA';
   else if (!topk && lokrDora) rsAdapter = 'LoKr + DoRA';
+  else if (!topk && lokr) rsAdapter = 'LoKr';
+  else if (dora) rsAdapter = 'DoRA';
   else if (regularLora) rsAdapter = 'LoRA';
   const loop = { ...defaultAnimaLoop, ...proc.train.anima_loop };
   const extra = extraLoopCalls(loop);
+  const reduced = cfg.fold_mode !== 'off';
+  const visits = (start: number, end: number) => end - start + 1 + (extra > 0
+    ? Math.max(0, Math.min(loop.last_block, end) - Math.max(loop.first_block, start) + 1) * (loop.passes - 1)
+    : 0);
   const rsUnsupported = animaDepth(model.arch) !== 28 ||
     !rsAdapter || proc.train.train_text_encoder || proc.train.train_unet === false ||
     (proc.train.dtype && !['bf16', 'bfloat16'].includes(proc.train.dtype));
@@ -111,7 +119,13 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
                 <span>{extra ? `Anima Loop 적용 시 블록 호출 28 → ${28 + extra}회` : 'Anima Loop · 현재 설정에서는 반복 없음'}</span>
                 <span className="tabular-nums">{`RS ${selectedRS}/4 선택`}</span>
               </p>
-              {extra > 0 && (
+              {reduced && (
+                <p className="tabular-nums">
+                  {cfg.fold_mode === 'fold' ? 'Fold' : 'Route'}
+                  {` · 전체 토큰 ${visits(0, 1) + visits(26, 27)}회 · 약 1/4 토큰 ${visits(2, 3) + visits(22, 25)}회 · 약 1/16 토큰 ${visits(4, 21)}회`}
+                </p>
+              )}
+              {extra > 0 && (!reduced || !cfg.fold_direct) && (
                 <p>자동 조절을 켜면 한 장만 반복해도 배치 전체의 메모리를 계산합니다. 재사용 대상으로 선택된 호출은 셀프 어텐션 결과를 따로 보관합니다.</p>
               )}
             </div>
@@ -138,7 +152,7 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
                   onChange={e => update({ rs_reserve_mib: Number(e.target.value) })} />
               </label>
               <p className="text-xs leading-5 text-gray-400">
-                {lokrDora || topk ? '첫 기울기 누적 구간은 기존 설정을 사용합니다. ' : '첫 순전파는 기존 설정을 사용합니다. '}
+                {lokr || dora || topk ? '첫 기울기 누적 구간은 기존 설정을 사용합니다. ' : '첫 순전파는 기존 설정을 사용합니다. '}
                 이후 버킷과 배치별로 메모리가 남으면
                 설정한 비율보다 적은 블록을 재계산합니다. 메모리가 빠듯하면 여유량을 높이세요.
               </p>
@@ -159,6 +173,8 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
             <input type="checkbox" name="rs_lora" checked={cfg.rs_lora} onChange={e => update({ rs_lora: e.target.checked })} />
             {validTopK ? (lokrDora ? 'TopKLoRA 및 LoKr + DoRA 중간값 절약' : 'TopKLoRA 중간값 절약')
               : lokrDora ? 'LoKr + DoRA 중간값 절약 · 역전파 때 가중치와 GELU 출력 복원'
+              : lokr && !topk ? 'LoKr 중간값 절약 · 역전파 때 인자별 행렬곱 복원'
+              : dora ? 'DoRA 중간값 절약 · 역전파 때 어댑터 출력 복원'
               : regularLora ? 'LoRA 중간값 절약 · 지원 시 Triton으로 MLP 연산 통합' : '어댑터 중간값 절약'}
           </label>
           {topk && !rsUnsupported && cfg.rs_lora && (
@@ -183,10 +199,8 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
               ? 'VRAM은 선택한 레이어와 전체 Rank, 이미지·텍스트 토큰 수를 기준으로 계산합니다.'
               : lokrDora
               ? '선택한 레이어의 크기로 VRAM을 계산합니다. Full LoKr는 검사 통과 시 Triton으로 역전파 연산을 통합하고, 분해형은 PyTorch로 중간값을 복원합니다.'
-              : '28블록 Anima Base · BF16에서 일반 LoRA, LoKr + DoRA, TopKLoRA 단독과 LoKr + DoRA + TopKLoRA 혼합을 지원합니다.'}
-            {lokr && !net?.use_dora && (topk
-              ? ' 혼합형에서 RS를 사용하려면 Target에서 Use DoRA · LoKr를 켜세요.'
-              : ' Target에서 Use DoRA를 켜세요.')}
+              : '28블록 Anima Base · BF16에서 LoRA, LoKr, DoRA, LoKr + DoRA, TopKLoRA 및 LoKr + DoRA + TopKLoRA를 지원합니다.'}
+            {lokr && !net?.use_dora && topk && ' 혼합형에서 RS를 사용하려면 Target에서 Use DoRA · LoKr를 켜세요.'}
           </p>
           {(cfg.rs_lora || cfg.rs_memory || cfg.rs_norm) && rsUnsupported && (
             <p className="text-xs text-amber-300">현재 모델, 어댑터 또는 학습 설정에서는 RS 가속을 건너뜁니다.</p>
@@ -209,8 +223,8 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
                     onChange={e => update({ fold_mode: e.target.value as AnimaOptimizationConfig['fold_mode'] })}
                   >
                     <option value="off">끄기 · 전체 토큰</option>
-                    <option value="fold" disabled={loop.enabled}>Fold · 이웃 토큰 평균</option>
-                    <option value="route" disabled={loop.enabled}>Route · 무작위 토큰 선택</option>
+                    <option value="fold" disabled={animaDepth(model.arch) !== 28}>Fold · 이웃 토큰 평균</option>
+                    <option value="route" disabled={animaDepth(model.arch) !== 28}>Route · 무작위 토큰 선택</option>
                   </select>
                 </label>
                 {cfg.fold_mode !== 'off' && (
@@ -218,13 +232,16 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
                     {cfg.fold_mode === 'fold'
                       ? '2×2 영역을 두 번 접어 중앙 18개 블록을 계산한 뒤 변화량을 원래 위치에 더합니다.'
                       : '두 번에 걸쳐 토큰의 1/4씩을 선택합니다. 나머지는 중간 블록을 건너뛰고 원래 위치로 돌아갑니다.'}
+                    {loop.enabled && (cfg.fold_mode === 'fold'
+                      ? ' 루프가 축소·복원 경계를 지나면 각 블록에 맞게 토큰 수를 조절합니다.'
+                      : ' 같은 순전파 안에서 루프 반복과 역전파에 동일한 토큰 위치를 사용합니다.')}
                   </p>
                 )}
               </div>
               {cfg.fold_mode === 'off' ? (
                 <p className="self-center text-xs leading-5 text-gray-400">
                   {loop.enabled
-                    ? 'Anima Loop를 사용하는 동안에는 전체 토큰으로 학습합니다. Fold와 Route를 사용하려면 루프를 꺼 주세요.'
+                    ? 'Anima Loop와 함께 Fold 또는 Route를 선택할 수 있습니다. 현재는 전체 토큰으로 학습합니다.'
                     : 'Anima Base의 중간 블록에서만 이미지 토큰 수를 줄입니다. 샘플 생성과 검증에는 전체 토큰을 사용합니다.'}
                 </p>
               ) : (
@@ -266,10 +283,16 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
                       축소 구간에서 블록 재계산 생략
                     </label>
                     <p className="text-xs leading-5 text-gray-400">
-                      끄면 기존 해상도별 체크포인팅 비율을 따릅니다. 켜면 속도를 우선하고 VRAM을 더 사용합니다.
-                      {cfg.rs_memory && ' RS 자동 조절은 전체 토큰 구간에 적용됩니다.'}
+                      {cfg.rs_memory && !cfg.fold_direct
+                        ? 'RS가 축소 구간에서도 각 블록의 토큰 수와 반복 횟수에 맞춰 재계산을 조절합니다.'
+                        : '끄면 기존 해상도별 체크포인팅 비율을 따릅니다. 켜면 VRAM을 더 사용합니다.'}
                       {cfg.fold_direct && (net?.use_dora || net?.type === 'lokr') && ' LoKr·DoRA는 재계산 유지를 권장합니다.'}
                     </p>
+                    {cfg.rs_memory && cfg.fold_direct && (
+                      <p role="status" className="text-xs leading-5 text-amber-300">
+                        축소 구간에서는 RS 자동 조절과 셀프 어텐션 재사용을 건너뜁니다. RS 4종을 함께 쓰려면 재계산 생략을 꺼 주세요.
+                      </p>
+                    )}
                   </div>
                 )}
                 <p role="note" className="rounded border border-amber-400/30 bg-amber-400/5 px-3 py-2 text-xs leading-5 text-amber-200">

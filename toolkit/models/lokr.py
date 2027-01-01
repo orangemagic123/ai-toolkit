@@ -384,6 +384,9 @@ class LokrModule(ToolkitModuleMixin, nn.Module):
 
     def add_to_base(self, x, base_out):
         """Factorized Linear residual, also usable after a fused base GEMM."""
+        compact = getattr(self, "_anima_rs_factorized", None)
+        if compact is not None and self.training and torch.is_grad_enabled():
+            return compact(self, x, base_out=base_out)
         A, w2a, w2b = self._get_delta_factors()
         # match the base path's compute dtype (usually bf16) rather than
         # upcasting the (much larger) activation tensor to the fp32 master

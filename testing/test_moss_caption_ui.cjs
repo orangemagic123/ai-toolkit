@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('../ui/node_modules/typescript');
+const YAML = require('../ui/node_modules/yaml');
 
 const file = path.join(__dirname, '../ui/src/app/jobs/new/jobConfig.ts');
 const compiled = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
@@ -161,7 +162,7 @@ rsProc.model.arch = 'anima:2.9b';
 assert.equal(skipWarning(), true);
 rsProc.model.arch = 'anima';
 rsProc.network.type = 'lokr';
-assert.equal(skipWarning(), true);
+assert.equal(skipWarning(), false);
 const rsAll = () => rsFields().find(n => n.type === 'button' && n.props.name === 'rs_all')?.props;
 const rsText = text => rsFields().some(n => String(n.props?.children).includes(text));
 for (const alias of ['weight_decompose', 'dora_wd']) {
@@ -171,8 +172,8 @@ for (const alias of ['weight_decompose', 'dora_wd']) {
   legacy.config.process[0].network.use_dora = false;
   assert.equal(migrateJobConfig(legacy).config.process[0].network.use_dora, false);
 }
-assert.equal(rsAll(), undefined);
-assert.ok(rsText('Use DoRA'));
+assert.ok(rsAll());
+assert.ok(rsText('LoKr 중간값 절약'));
 rsProc.network.use_dora = true;
 rsProc.network.linear = 9999999999;  // Full LoKr has no LoRA rank limit
 rsProc.network.lokr_full_rank = true;
@@ -216,8 +217,8 @@ loopForm().props.onToggle(true);
 assert.equal(skipWarning(), false);
 assert.ok(rsText('28 → 36회'));
 assert.ok(rsText('RS 4/4 선택'));
-assert.equal(foldOption('fold').disabled, true);
-assert.equal(foldOption('route').disabled, true);
+assert.equal(foldOption('fold').disabled, false);
+assert.equal(foldOption('route').disabled, false);
 assert.equal(acceleration.animaOptimizationError(rsProc), null);
 elements(loopForm()).find(n => n.type === 'button' && n.props.children === 'C 혼합 · 50%').props.onClick();
 assert.equal(rsProc.train.anima_loop.probability, .5);
@@ -289,7 +290,8 @@ delete rsProc.train.anima_loop;
 assert.deepEqual(clone(rsProc), noLoop);
 console.log('Anima Loop + RS UI: LoRA, LoKr + DoRA, standalone and hybrid TopKLoRA, toggles and round-trip passed');
 rsProc.network.type = 'lora';
-assert.equal(skipWarning(), true, 'LoRA + DoRA retains the original path');
+assert.equal(skipWarning(), false);
+assert.ok(rsText('DoRA 중간값 절약'));
 rsProc.network = clone(restored.network);
 assert.ok(rsText('LoRA 중간값 절약'));
 rsInput('rs_memory').onChange({ target: { checked: false } });
@@ -329,8 +331,71 @@ for (const patch of [
   Object.assign(other.train.anima_optimizations, patch);
   assert.ok(acceleration.animaOptimizationError(other), JSON.stringify(patch));
 }
+const beforeCombined = clone(rsProc);
+rsInput('rs_memory').onChange({ target: { checked: true } });
+rsInput('fold_direct').onChange({ target: { checked: false } });
+for (const network of [
+  { type: 'lora' }, { type: 'lokr', lokr_full_rank: true, linear: 9999999999 },
+  { type: 'lora', use_dora: true }, { type: 'lokr', use_dora: true },
+  { type: 'topklora' }, { type: 'lokr', use_dora: true, topk_lora: { rank: 128, k: 16 } },
+]) {
+  rsProc.network = clone(network);
+  for (const mode of ['layer', 'range']) {
+    rsProc.train.anima_loop = mode === 'layer' ? { enabled: true } :
+      { enabled: true, mode, first_block: 0, last_block: 3, passes: 4 };
+    for (const value of ['fold', 'route']) {
+      assert.equal(foldOption(value).disabled, false);
+      foldSelect().onChange({ target: { value } });
+      assert.equal(skipWarning(), false);
+      assert.equal(acceleration.animaOptimizationError(rsProc), null);
+      assert.equal(animaLoop.animaLoopError(rsProc), null);
+      assert.ok(rsText('RS 4/4 선택'));
+      assert.ok(rsText(mode === 'layer' ? '1/16 토큰 26회' : '전체 토큰 10회'));
+      assert.ok(rsText(value === 'fold' ? '축소·복원 경계' : '동일한 토큰 위치'));
+      assert.ok(rsText('각 블록의 토큰 수와 반복 횟수'));
+      const serialized = migrateJobConfig(clone(savedJob)).config.process[0];
+      assert.equal(serialized.train.anima_loop.enabled, true);
+      assert.equal(serialized.train.anima_optimizations.fold_mode, value);
+      assert.equal(serialized.train.anima_optimizations.fold_dense_tail, 11);
+      assert.equal(serialized.train.anima_optimizations.rs_reserve_mib, 3072);
+      for (const key of ['rs_memory', 'rs_replay', 'rs_lora', 'rs_norm']) {
+        assert.equal(serialized.train.anima_optimizations[key], true);
+      }
+      rsInput('fold_direct').onChange({ target: { checked: true } });
+      assert.ok(rsText('셀프 어텐션 재사용을 건너뜁니다'));
+      rsInput('fold_direct').onChange({ target: { checked: false } });
+      loopForm().props.onToggle(false);
+      assert.equal(foldSelect().value, value);
+      loopForm().props.onToggle(true);
+      assert.equal(foldSelect().value, value);
+    }
+  }
+}
+Object.assign(rsProc, beforeCombined);
+console.log('Anima Fold/Route + Loop + all RS settings, 6 adapter layouts and serialization passed');
+const examplePath = path.join(__dirname, '../config/examples/train_topklora_anima_fold_loop_rs_vast.yaml');
+const exampleJob = migrateJobConfig(YAML.parse(fs.readFileSync(examplePath, 'utf8')));
+const exampleProc = exampleJob.config.process[0];
+assert.equal(acceleration.animaOptimizationError(exampleProc), null);
+assert.equal(animaLoop.animaLoopError(exampleProc), null);
+assert.equal(topk.topkError(exampleProc), null);
+assert.deepEqual(clone(exampleProc.datasets[0].resolution), [768, 1024, 1536]);
+const exampleFields = elements(AnimaOptimizations({
+  processConfig: exampleProc, onChange: cfg => { exampleProc.train.anima_optimizations = clone(cfg); },
+}));
+const exampleMode = exampleFields.find(n => n.props?.name === 'fold_mode').props;
+assert.equal(exampleMode.value, 'fold');
+assert.ok(exampleFields.some(n => String(n.props?.children).includes('RS 4/4 선택')));
+assert.ok(!exampleFields.some(n => String(n.props?.children).includes('RS 가속을 건너뜁니다')));
+exampleMode.onChange({ target: { value: 'route' } });
+const imported = migrateJobConfig(YAML.parse(YAML.stringify(exampleJob))).config.process[0];
+assert.equal(imported.train.anima_loop.enabled, true);
+assert.equal(imported.train.anima_optimizations.fold_mode, 'route');
+assert.equal(imported.train.anima_optimizations.fold_dense_tail, 200);
+assert.equal(imported.train.anima_optimizations.fold_direct, false);
+assert.equal(acceleration.animaOptimizationError(imported), null);
+console.log('Vast.ai mixed-resolution example import and route export passed');
 for (const modify of [
-  p => { p.train.anima_loop = { enabled: true }; },
   p => { p.train.train_unet = false; },
   p => { delete p.network; },
   p => { p.model.arch = 'anima:2.9b'; },

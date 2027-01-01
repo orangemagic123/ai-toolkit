@@ -12,7 +12,7 @@ from ..optimizations import _projection_adapter
 
 
 def _plain(adapter, kind=LoRAModule):
-    if (type(adapter) is not kind or adapter.full_rank or adapter.nora_mode == "continuous"
+    if (type(adapter) is not kind or getattr(adapter, "full_rank", False) or adapter.nora_mode == "continuous"
             or adapter.org_module[0]._backward_hooks or adapter._runtime_scale.requires_grad
             or adapter.dropout or adapter.rank_dropout or adapter.module_dropout
             or hasattr(adapter, "scalar") or getattr(adapter, "lora_mid", None) is not None):
@@ -137,10 +137,10 @@ class CompactFeedForward:
                 or any(m._forward_hooks or m._forward_pre_hooks or m._backward_hooks
                        or hasattr(m, "_hf_hook") or hasattr(m, "_memory_manager") for m in ff.net)):
             return None
-        # LoKr + DoRA owns its entire projection, so it cannot use the
-        # additive LoRA / packed QKV path. Only accept a qualified Linear.
+        # A compact LoKr or DoRA projection owns its own backward pass.
         adapter = getattr(output.forward, "__self__", None)
-        if getattr(adapter, "_anima_rs_dora", None) is not None:
+        if (getattr(adapter, "_anima_rs_dora", None) is not None or
+                getattr(adapter, "_anima_rs_factorized", None) is not None):
             return cls(ff, adapter)
         adapter = _projection_adapter(output)
         if getattr(adapter, "_anima_rs_topk", None) is not None and _plain(adapter, TopKLoRAModule):
@@ -159,7 +159,7 @@ class CompactFeedForward:
                 or not adapter.training or not _active(net, hidden_states.size(0))
                 or self.output.weight.requires_grad or hidden_states.dtype != self.output.weight.dtype):
             return self.original(hidden_states, *args, **kwargs)
-        compact = getattr(adapter, "_anima_rs_dora", None)
+        compact = getattr(adapter, "_anima_rs_dora", None) or getattr(adapter, "_anima_rs_factorized", None)
         if compact is not None:
             return compact(adapter, self.project(hidden_states), gelu=True)
         fused = self._can_fuse(hidden_states)
