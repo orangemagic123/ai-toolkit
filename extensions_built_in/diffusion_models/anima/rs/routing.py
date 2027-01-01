@@ -36,6 +36,64 @@ class LoKrCost(NamedTuple):
     workspace: int
 
 
+class TopKCost(NamedTuple):
+    image: int
+    text: int
+    outside: int
+    weights: int
+    rank: int
+    cast_per_block: int = 0
+
+    def estimate(self, batch, tokens, context):
+        # Dimensions are per token, per visit. Keep a separate allowance for
+        # one replay, the topk indices, FP32 softmax and its backward scratch.
+        per_block = batch * (self.image * tokens + self.text * context)
+        longest = max(tokens if self.image or self.outside else 0, context if self.text else 0)
+        workspace = (self.weights + per_block + batch * self.outside * max(tokens, context)
+                     + 32 * self.rank * batch * longest)
+        return per_block, workspace
+
+
+def topk_cost(blocks, layers, opt):
+    """Account for real TopK projections, including packed KV and layer exclusions.
+
+    K can change on every optimizer step. Routing always consumes a full rank
+    tensor, so size for the whole schedule, including its first full-rank step.
+    """
+    costs, casts = {}, {}
+    weights = 0
+    ste = opt.gradient == "ste" and opt.k < opt.rank
+    for adapter in layers:
+        # Up projection input plus a mask. STE also needs the gate input.
+        # Ordinary autograd can retain the FP32 softmax and a dense mask.
+        if getattr(adapter, "_anima_rs_topk", None) is not None:
+            if opt.k == opt.rank:
+                # No routing at full rank. A plain ReLU can retain its output.
+                size = 2 + 2 * (opt.activation == "relu")
+            else:
+                size = 3 + 2 * ste
+        else:
+            size = 4 + 6 * ste + 2 * (opt.activation == "relu")
+        if adapter.dropout or adapter.rank_dropout:
+            size += 6
+        layer = adapter.org_module[0]
+        costs[layer] = size * adapter.lora_dim
+        # One set of master gradients and BF16 cast weights per model.
+        params = [p for p in adapter.parameters() if p.requires_grad]
+        casts[layer] = sum(2 * p.numel() for p in params)
+        weights += casts[layer] + sum(p.nbytes for p in params)
+    image = text = cast_per_block = 0
+    remaining = set(costs)
+    for block in blocks:
+        selected = costs.keys() & set(block.modules())
+        remaining.difference_update(selected)
+        kv = {block.attn2.to_k, block.attn2.to_v}
+        text = max(text, sum(costs[m] for m in selected & kv))
+        image = max(image, sum(costs[m] for m in selected - kv))
+        cast_per_block = max(cast_per_block, sum(casts[m] for m in selected))
+    return TopKCost(image, text, sum(costs[m] for m in remaining), weights, opt.rank, cast_per_block)
+
+
 def lokr_cost(blocks, layers):
     """Budget actual selected DoRA weights, including partially optimized blocks.
 
@@ -65,7 +123,7 @@ def lokr_cost(blocks, layers):
 
 
 def plan_counts(free, reserve_mib, batch, tokens, context, width, depth, rank, *,
-                compact=False, minimum=0, cache=False, lokr=None, looping=False):
+                compact=False, minimum=0, cache=False, lokr=None, topk=None, looping=False):
     """Conservative BF16 cost model calibrated on Cosmos, including trainable AdaLN.
 
     Count only *additional* bytes relative to checkpointing every block. Each
@@ -87,6 +145,10 @@ def plan_counts(free, reserve_mib, batch, tokens, context, width, depth, rank, *
     if lokr is not None:
         spare -= lokr.workspace
         per_block += lokr.per_block
+    if topk is not None:
+        topk_block, scratch = topk.estimate(batch, tokens, context)
+        spare -= scratch
+        per_block += topk_block
     if not cache:
         return max(minimum, min(depth, spare // per_block)), 0
     # Keep one checkpoint-local self-attention result and its log-sum-exp
@@ -126,7 +188,7 @@ def extra_direct(depth, percent, affordable, counts=None):
 class AdaptiveCheckpoints:
     """An instance belongs to a single transformer, never to an optimizer or a file."""
     def __init__(self, transformer, control, reserve_mib, rank, compact, log, replay=None, *,
-                 lokr=None, warmup=1):
+                 lokr=None, topk=None, warmup=1):
         self.blocks = transformer.transformer_blocks  # live list, including after block compilation
         self.original = transformer._gradient_checkpointing_func
         self.inner = (getattr(self.original, "for_selected_block", self.original)
@@ -136,6 +198,7 @@ class AdaptiveCheckpoints:
         self.rank = rank
         self.compact = compact
         self.lokr = lokr
+        self.topk = topk
         self.warmup = warmup
         self.log = log
         self.replay = replay
@@ -177,7 +240,7 @@ class AdaptiveCheckpoints:
             self.loop_checked = frozenset(id(self.blocks[i]) for i in checkpoint_indices(len(counts), pct)
                                           if counts[i] > 1)
         if not self.warmed:
-            # LoKr can have large optimizer states. Leave the first accumulation
+            # Adapters can have large optimizer states. Leave the first accumulation
             # window on the configured path before sampling available memory.
             self.warmup -= 1
             self.warmed = self.warmup <= 0
@@ -199,9 +262,14 @@ class AdaptiveCheckpoints:
         # backward. Reserve a little more until we can observe fragmentation.
         if old is None:
             free -= 512 * _MIB
+        if looping and self.topk is not None:
+            # Repeated visits share master gradients, but can retain separate
+            # BF16 casts of the same projection until the enclosing backward.
+            free -= (depth - len(counts)) * self.topk.cast_per_block
         affordable, retained = plan_counts(
             free, self.reserve_mib, batch, tokens, text.shape[1], width, depth, self.rank,
-            compact=self.compact, minimum=depth - len(checked), cache=cache, lokr=self.lokr, looping=looping,
+            compact=self.compact, minimum=depth - len(checked), cache=cache,
+            lokr=self.lokr, topk=self.topk, looping=looping,
         )
         if old is not None and affordable == old[0] + 1 and affordable < depth:
             affordable = old[0]  # avoid jitter at an allocator boundary

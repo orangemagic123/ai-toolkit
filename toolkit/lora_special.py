@@ -220,6 +220,10 @@ class TopKLoRAModule(LoRAModule):
 
     def _lora_down_forward(self, x):
         network = self.network_ref()
+        compact = getattr(self, "_anima_rs_topk", None)
+        if compact is not None and self.training and torch.is_grad_enabled():
+            # Both packed QKV and ordinary Linear calls use this projection.
+            return compact(self.lora_down(x), network)
         schedule = getattr(network, "_anima_topk_schedule", None)
         if schedule is not None and torch.is_grad_enabled():
             return schedule(self.lora_down(x), network.topk_lora, self.training)

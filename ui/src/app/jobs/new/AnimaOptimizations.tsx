@@ -4,6 +4,7 @@ import Card from '@/components/Card';
 import type { AnimaOptimizationConfig, ProcessConfig } from '@/types';
 import { animaDepth, animaLoopError, defaultAnimaLoop, extraLoopCalls } from '@/utils/animaLoop';
 import { defaultAnimaOptimizations, animaOptimizationError } from '@/utils/animaOptimizations';
+import { resolveTopK, topkError, topkStop, topkTargets } from '@/utils/topkLora';
 
 type Props = {
   processConfig: ProcessConfig;
@@ -29,13 +30,24 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
   else if (tail && totalSteps !== null)
     schedule = `총 ${totalSteps}스텝 중 처음 ${totalSteps - tail}스텝은 축소하고, 마지막 ${tail}스텝은 전체 토큰을 사용합니다.`;
   const lokr = net?.type?.toLowerCase() === 'lokr';
-  const lokrDora = lokr && !!net?.use_dora && !net?.topk_lora;
+  const lokrDora = lokr && !!net?.use_dora;
+  const topk = resolveTopK(net);
+  const validTopK = !!topk && !topkError(proc) && (net?.type === 'topklora' || lokrDora);
+  const topkMlp = validTopK && (topk?.target === 'attn_mlp' || topk?.target === 'all_linear') &&
+    !net?.network_kwargs?.exclude_layer_groups?.includes('mlp');
+  const anneal = topk && (totalSteps === null
+    ? topk.k_start !== topk.k && topk.anneal_fraction > 0
+    : topkStop(topk, totalSteps) > 0);
   const regularLora = net?.type?.toLowerCase() === 'lora' && !net.use_dora && !net.topk_lora &&
     (net.linear ?? 4) <= 256 && net.nora !== 'continuous';
+  let rsAdapter = '';
+  if (validTopK) rsAdapter = lokrDora ? 'LoKr + DoRA + TopKLoRA' : 'TopKLoRA';
+  else if (!topk && lokrDora) rsAdapter = 'LoKr + DoRA';
+  else if (regularLora) rsAdapter = 'LoRA';
   const loop = { ...defaultAnimaLoop, ...proc.train.anima_loop };
   const extra = extraLoopCalls(loop);
   const rsUnsupported = animaDepth(model.arch) !== 28 ||
-    !(regularLora || lokrDora) || proc.train.train_text_encoder || proc.train.train_unet === false ||
+    !rsAdapter || proc.train.train_text_encoder || proc.train.train_unet === false ||
     (proc.train.dtype && !['bf16', 'bfloat16'].includes(proc.train.dtype));
   const replayCompile = model.compile && model.block_compile && cfg.dynamic_sequence &&
     model.compile_dynamic !== false && (model.compile_mode ?? 'default') === 'default';
@@ -72,8 +84,24 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
         </div>
         <fieldset className="flex flex-col gap-2 border-t border-gray-700 pt-3 md:col-span-2">
           <legend className="pr-3 text-sm font-medium">
-            RS 가속 · Anima Base{lokrDora ? ' · LoKr + DoRA' : regularLora ? ' · LoRA' : ''}
+            RS 가속 · Anima Base{rsAdapter && ` · ${rsAdapter}`}
           </legend>
+          {topk && !rsUnsupported && (
+            <div className="rounded-md border border-gray-700 bg-gray-950/40 px-3 py-2 text-xs leading-5 text-gray-300" aria-live="polite">
+              <p className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                <span className="font-medium text-gray-100">{topkTargets[topk.target]}</span>
+                <span className="tabular-nums">
+                  {`Rank ${topk.rank} · K ${anneal ? `${topk.k_start} → ` : ''}${topk.k} · ${topk.gradient === 'ste' ? 'STE' : 'Hard'}`}
+                </span>
+                {!loop.enabled && <span>{`RS ${selectedRS}/4 선택`}</span>}
+              </p>
+              <p>
+                {lokrDora
+                  ? '선택한 레이어에는 TopKLoRA를 적용하고 나머지 학습 대상에는 LoKr + DoRA를 적용합니다.'
+                  : '선택한 레이어만 학습합니다. Full LoKr + DoRA 연산 최적화는 사용하지 않습니다.'}
+              </p>
+            </div>
+          )}
           {loop.enabled && !rsUnsupported && !animaLoopError(proc) && (
             <div
               className="rounded-md border border-blue-800/60 bg-blue-950/30 px-3 py-2 text-xs leading-5 text-blue-200"
@@ -110,7 +138,7 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
                   onChange={e => update({ rs_reserve_mib: Number(e.target.value) })} />
               </label>
               <p className="text-xs leading-5 text-gray-400">
-                {lokrDora ? '첫 기울기 누적 구간은 기존 설정을 사용합니다. ' : '첫 순전파는 기존 설정을 사용합니다. '}
+                {lokrDora || topk ? '첫 기울기 누적 구간은 기존 설정을 사용합니다. ' : '첫 순전파는 기존 설정을 사용합니다. '}
                 이후 버킷과 배치별로 메모리가 남으면
                 설정한 비율보다 적은 블록을 재계산합니다. 메모리가 빠듯하면 여유량을 높이세요.
               </p>
@@ -129,18 +157,36 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
           )}
           <label className="flex items-center gap-2">
             <input type="checkbox" name="rs_lora" checked={cfg.rs_lora} onChange={e => update({ rs_lora: e.target.checked })} />
-            {lokrDora ? 'LoKr + DoRA 중간값 절약 · 역전파 때 가중치와 GELU 출력 복원'
+            {validTopK ? (lokrDora ? 'TopKLoRA 및 LoKr + DoRA 중간값 절약' : 'TopKLoRA 중간값 절약')
+              : lokrDora ? 'LoKr + DoRA 중간값 절약 · 역전파 때 가중치와 GELU 출력 복원'
               : regularLora ? 'LoRA 중간값 절약 · 지원 시 Triton으로 MLP 연산 통합' : '어댑터 중간값 절약'}
           </label>
+          {topk && !rsUnsupported && cfg.rs_lora && (
+            <p className="text-xs leading-5 text-gray-400">
+              {topk.k === topk.rank
+                ? 'K가 Rank와 같아 모든 특징을 통과시킵니다. 이 경우 선택 마스크를 만들지 않습니다.'
+                : topk.gradient === 'ste'
+                ? '토큰별 선택 마스크를 보관하고 STE에 필요한 softmax는 역전파 때 계산합니다.'
+                : 'Hard 방식은 역전파에 필요한 선택 결과를 불리언 마스크로 보관합니다.'}
+              {lokrDora && ' LoKr + DoRA는 역전파 때 가중치를 복원합니다.'}
+              {topkMlp && (topk.rank <= 128
+                ? ' MLP의 두 투영이 사전 검사를 통과하면 Triton으로 연산을 통합합니다.'
+                : ' Rank 128을 넘는 MLP는 PyTorch로 GELU 출력을 복원합니다.')}
+            </p>
+          )}
           <label className="flex items-center gap-2">
             <input type="checkbox" name="rs_norm" checked={cfg.rs_norm} onChange={e => update({ rs_norm: e.target.checked })} />
             Q/K 정규화와 RoPE 통합 · Triton
           </label>
           <p className="text-xs leading-5 text-gray-400">
-            {lokrDora
+            {validTopK
+              ? 'VRAM은 선택한 레이어와 전체 Rank, 이미지·텍스트 토큰 수를 기준으로 계산합니다.'
+              : lokrDora
               ? '선택한 레이어의 크기로 VRAM을 계산합니다. Full LoKr는 검사 통과 시 Triton으로 역전파 연산을 통합하고, 분해형은 PyTorch로 중간값을 복원합니다.'
-              : '28블록 Anima Base · BF16 일반 LoRA 또는 LoKr + DoRA에서 사용할 수 있습니다.'}
-            {lokr && !net?.use_dora && !net?.topk_lora && ' Target에서 Use DoRA를 켜세요.'}
+              : '28블록 Anima Base · BF16에서 일반 LoRA, LoKr + DoRA, TopKLoRA 단독과 LoKr + DoRA + TopKLoRA 혼합을 지원합니다.'}
+            {lokr && !net?.use_dora && (topk
+              ? ' 혼합형에서 RS를 사용하려면 Target에서 Use DoRA · LoKr를 켜세요.'
+              : ' Target에서 Use DoRA를 켜세요.')}
           </p>
           {(cfg.rs_lora || cfg.rs_memory || cfg.rs_norm) && rsUnsupported && (
             <p className="text-xs text-amber-300">현재 모델, 어댑터 또는 학습 설정에서는 RS 가속을 건너뜁니다.</p>

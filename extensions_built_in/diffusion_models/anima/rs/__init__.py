@@ -4,14 +4,45 @@
 import torch
 from diffusers.models.transformers.transformer_cosmos import CosmosTransformerBlock
 
-from toolkit.lora_special import LoRAModule
+from toolkit.lora_special import LoRAModule, TopKLoRAModule
 from toolkit.models.lokr import LokrModule
+from toolkit.topk_lora import TopKConfig
 from ..optimizations import AnimaAttention
-from .routing import AdaptiveCheckpoints, lokr_cost
+from .routing import AdaptiveCheckpoints, lokr_cost, topk_cost
 
 
 def _lokr_dora(layers):
     return bool(layers) and all(type(layer) is LokrModule and layer.weight_decompose for layer in layers)
+
+
+def _split_topk(layers):
+    routed, other = [], []
+    for layer in layers:
+        (routed if type(layer) is TopKLoRAModule else other).append(layer)
+    return routed, other
+
+
+def _supported_adapters(network):
+    layers = getattr(network, "unet_loras", None)
+    if not layers or getattr(network, "is_lorm", False):
+        return False
+    opt = getattr(network, "topk_lora", None)
+    if opt is None:
+        return _lokr_dora(layers) or all(
+            type(l) is LoRAModule and not l.full_rank and l.nora_mode != "continuous" and l.lora_dim <= 256
+            for l in layers)
+    if not isinstance(opt, TopKConfig):
+        return False
+    # Check the actual modules after exclusions. A hybrid's Full LoKr
+    # sentinel is unrelated to the feature rank of the TopK projections.
+    routed, rest = _split_topk(layers)
+    if not routed or any(l.full_rank or l.nora_mode != "off" or l.lora_dim != opt.rank for l in routed):
+        return False
+    kind = getattr(network, "network_type", "").lower()
+    dora = getattr(network, "use_dora", False)
+    if kind == "topklora":
+        return not rest and not dora
+    return kind == "lokr" and dora and _lokr_dora(rest)
 
 
 def _unsupported(transformer, network, train, device):
@@ -26,12 +57,8 @@ def _unsupported(transformer, network, train, device):
            or type(b.attn1.processor) is not AnimaAttention or type(b.attn2.processor) is not AnimaAttention
            for b in blocks):
         return "requires BF16 Cosmos attention with width 2048"
-    layers = getattr(network, "unet_loras", None)
-    regular = layers and all(type(l) is LoRAModule and not l.full_rank and l.nora_mode != "continuous"
-                             and l.lora_dim <= 256 for l in layers)
-    if (getattr(network, "is_lorm", False) or getattr(network, "topk_lora", None) is not None
-            or not (regular or _lokr_dora(layers))):
-        return "requires regular LoRA (rank up to 256) or LoKr + DoRA"
+    if not _supported_adapters(network):
+        return "requires regular LoRA (rank up to 256), TopKLoRA or LoKr + DoRA with optional TopKLoRA"
     if getattr(train, "train_text_encoder", False) or any(p.requires_grad for p in transformer.parameters()):
         return "requires frozen base weights and text encoder"
     return None
@@ -55,7 +82,11 @@ def _replay(model, network, options, log):
 
 
 def install_kernels(transformer, options, device, log, *, network=None):
-    """Shared by qualified training jobs and the one-block hardware benchmark."""
+    """Install requested kernels. Return whether every block has a compact MLP."""
+    topk = getattr(network, "topk_lora", None)
+    if topk is not None and not _supported_adapters(network):
+        log("[Anima RS] Keeping original projections for unsupported TopKLoRA adapter layout")
+        return False
     compact = False
     if options.rs_norm:
         try:
@@ -77,6 +108,22 @@ def install_kernels(transformer, options, device, log, *, network=None):
     if options.rs_lora:
         if hasattr(torch.library, "custom_op"):
             layers = getattr(network, "unet_loras", None)
+            if topk is not None:
+                from .topk import compact_gate
+                from .adapters import install_compact_mlp
+                # Register before wrapping the FF so a hybrid also supports
+                # TopK on both MLP projections. Ordinary and packed attention
+                # both call TopKLoRAModule._lora_down_forward.
+                routed, layers = _split_topk(layers)
+                for layer in routed:
+                    layer._anima_rs_topk = compact_gate
+                log(f"[Anima RS] Compact TopKLoRA gates={len(routed)}, "
+                    f"gradient={topk.gradient}, LoKr+DoRA={len(layers)}")
+                if not layers:
+                    mlps, fused = install_compact_mlp(transformer, device, log)
+                    log(f"[Anima RS] Compact TopKLoRA MLP={mlps}/{len(transformer.transformer_blocks)}, "
+                        f"Triton projections={fused}")
+                    return mlps == len(transformer.transformer_blocks)
             if _lokr_dora(layers):
                 from .lokr import install_lokr
                 return install_lokr(transformer, layers, log, device)
@@ -103,21 +150,26 @@ def install_rs(transformer, network, train, options, backend, device, checkpoint
         log("[Anima RS] Unbounded SDPA workspace, keeping configured checkpointing")
         return None
     layers = network.unet_loras
-    cost = None
+    cost = topk = None
     warmup = 1
-    if _lokr_dora(layers):
+    if getattr(network, "topk_lora", None) is not None:
+        routed, layers = _split_topk(layers)
+        topk = topk_cost(transformer.transformer_blocks, routed, network.topk_lora)
+        log(f"[Anima RS] TopKLoRA rank={topk.rank}, bytes per image/text token={topk.image}/{topk.text}")
+    if topk is not None or _lokr_dora(layers):
         # Full LoKr stores a sentinel in lora_dim. Its trainable matrices
         # and temporary DoRA weights have no LoRA rank axis.
         rank = 0
-        cost = lokr_cost(transformer.transformer_blocks, layers)
         warmup = max(1, getattr(train, "gradient_accumulation", 1),
                      getattr(train, "gradient_accumulation_steps", 1))
-        log(f"[Anima RS] LoKr+DoRA additional memory: {cost.per_block / 2**20:.1f} MiB/block, "
-            f"{cost.workspace / 2**20:.1f} MiB workspace, warm-up={warmup} passes")
+        if layers:
+            cost = lokr_cost(transformer.transformer_blocks, layers)
+            log(f"[Anima RS] LoKr+DoRA additional memory: {cost.per_block / 2**20:.1f} MiB/block, "
+                f"{cost.workspace / 2**20:.1f} MiB workspace, warm-up={warmup} passes")
     else:
         rank = max(l.lora_dim for l in layers)
     plan = AdaptiveCheckpoints(transformer, checkpointing, options.rs_reserve_mib, rank, compact, log,
-                               replay=_replay(model, network, options, log), lokr=cost, warmup=warmup)
+                               replay=_replay(model, network, options, log), lokr=cost, topk=topk, warmup=warmup)
     transformer._gradient_checkpointing_func = plan
     log("[Anima RS] Adaptive checkpointing enabled after warm-up")
     return plan
