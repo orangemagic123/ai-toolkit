@@ -229,15 +229,15 @@ def predict_velocity(
         ref_kv_cache["mask"] = ref_mask
 
     # (B, imglen, c*p*p) -> (B, c, h, w)
-    velocity = rearrange(
-        out,
-        "b (h w) (c ph pw) -> b c (h ph) (w pw)",
-        ph=patch,
-        pw=patch,
-        h=h // patch,
-        w=w // patch,
-    )
-    return velocity
+    def unpack(value):
+        return rearrange(
+            value, "b (h w) (c ph pw) -> b c (h ph) (w pw)",
+            ph=patch, pw=patch, h=h // patch, w=w // patch,
+        )
+
+    if joint_prediction is not None and joint_prediction.supervision is not None:
+        joint_prediction.supervision.transform(unpack)
+    return unpack(out)
 
 
 # ---------------------------------------------------------------------------

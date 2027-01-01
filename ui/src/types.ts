@@ -211,6 +211,10 @@ export interface AnimaLoopConfig {
   random_depth?: boolean;
   min_passes?: number;
   backprop_passes?: number;
+  input_injection?: boolean;
+  input_injection_strength?: number;
+  deep_supervision?: boolean;
+  deep_supervision_weight?: number;
   strength: number;
   probability: number;
   window: 'progress' | 'timestep';

@@ -602,7 +602,7 @@ class Krea2Model(JointTrainingMixin, QwenImageVAEHolderMixin, BaseModel):
             text_mask,
             ref_latents=ref_latents,
             isolate_refs=self.kv_cache,
-            **self.joint_prediction_options(timestep, latent_model_input.shape[0]),
+            **self.joint_prediction_options(timestep, latent_model_input.shape[0], kwargs.get("loop_supervision")),
         )
         return pred
 

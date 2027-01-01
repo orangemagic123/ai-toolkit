@@ -513,10 +513,16 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
             ref_kv_cache["kv"] = captured
             ref_kv_cache["mask"] = ref_valid
 
-        x = self.final_norm_video(x[:, :num_image])
-        x = x * (1 + head[:, 1, None]) + head[:, 0, None]
-        x = self.final_linear_video(x)
-        return x.transpose(1, 2).reshape(batch, -1, height, width)
+        def readout(hidden):
+            hidden = self.final_norm_video(hidden[:, :num_image])
+            hidden = hidden * (1 + head[:, 1, None]) + head[:, 0, None]
+            hidden = self.final_linear_video(hidden)
+            return hidden.transpose(1, 2).reshape(batch, -1, height, width)
+
+        output = readout(x)
+        if joint_prediction is not None and joint_prediction.supervision is not None:
+            joint_prediction.supervision.decode(readout)
+        return output
 
 
 def fuse_split_qkv(state_dict):

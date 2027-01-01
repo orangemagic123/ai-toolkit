@@ -502,7 +502,7 @@ class MossImageModel(JointTrainingMixin, BaseModel):
             mask,
             ref_latents=ref_latents,
             isolate_refs=self.kv_cache,
-            **self.joint_prediction_options(timestep, batch_size),
+            **self.joint_prediction_options(timestep, batch_size, kwargs.get("loop_supervision")),
         )
 
     def _chat(self, content: str) -> str:

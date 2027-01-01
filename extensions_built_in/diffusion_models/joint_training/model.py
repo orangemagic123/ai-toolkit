@@ -75,7 +75,7 @@ class JointTrainingMixin:
         self.joint_accelerated = getattr(transformer, "_joint_accelerated", False)
         return self.joint_memory
 
-    def joint_prediction_options(self, timestep, rows):
+    def joint_prediction_options(self, timestep, rows, supervision=None):
         if not torch.is_grad_enabled():
             return {}
         loop = mask = None
@@ -88,4 +88,5 @@ class JointTrainingMixin:
         return {"joint_prediction": JointPrediction(
             self.arch, loop, mask, reduction if reduction and reduction.active else None,
             self.joint_memory, self.joint_checkpointing, accelerated=self.joint_accelerated,
+            supervision=supervision if loop and loop.auxiliary_passes else None,
         )}

@@ -9,6 +9,10 @@ export const defaultAnimaLoop: Required<AnimaLoopConfig> = {
   random_depth: false,
   min_passes: 1,
   backprop_passes: 0,
+  input_injection: false,
+  input_injection_strength: 0.1,
+  deep_supervision: false,
+  deep_supervision_weight: 0.2,
   strength: 1,
   probability: 1,
   window: 'progress',
@@ -42,13 +46,16 @@ export const extraLoopCalls = (cfg: AnimaLoopConfig) =>
   cfg.enabled && cfg.strength > 0 && cfg.probability > 0 ? (cfg.last_block - cfg.first_block + 1) * (cfg.passes - 1) : 0;
 
 // The probability gate runs before a uniform draw. Depth 1 is an ordinary prediction.
-export function loopProfile(cfg: AnimaLoopConfig) {
+export function loopProfile(cfg: AnimaLoopConfig, modelDepth = 28) {
   const extra = extraLoopCalls(cfg);
   const low = cfg.random_depth ? (cfg.min_passes ?? 1) : cfg.passes;
   const minExtra = extra ? (cfg.last_block - cfg.first_block + 1) * (low - 1) : 0;
-  const calls = (base: number, repeated: number) => {
-    const min = base + (extra ? repeated * (low - 1) : 0);
-    const max = base + (extra ? repeated * (cfg.passes - 1) : 0);
+  const supervised = extra > 0 && cfg.deep_supervision && (cfg.deep_supervision_weight ?? defaultAnimaLoop.deep_supervision_weight) > 0;
+  const exits = (p: number) => supervised ? Math.max(0, Math.min(p, cfg.backprop_passes || p) - 1) : 0;
+  const suffix = (depth: number) => Math.max(0, depth - cfg.last_block - 1);
+  const calls = (base: number, repeated: number, tail = 0) => {
+    const min = base + (extra ? repeated * (low - 1) + tail * exits(low) : 0);
+    const max = base + (extra ? repeated * (cfg.passes - 1) + tail * exits(cfg.passes) : 0);
     return min === max ? String(max) : `${min}~${max}`;
   };
   const breakdown = (depth: number) => {
@@ -56,17 +63,21 @@ export function loopProfile(cfg: AnimaLoopConfig) {
     return Array.from({ length: cfg.passes - low + 1 }, (_, i) => {
       const passes = low + i;
       const backward = Math.min(passes, cfg.backprop_passes || passes);
-      const blocks = depth + (passes - 1) * (cfg.last_block - cfg.first_block + 1);
+      const blocks = depth + (passes - 1) * (cfg.last_block - cfg.first_block + 1) + exits(passes) * suffix(depth);
       return { passes, forwardOnly: passes - backward, backward, blocks };
     });
   };
+  // The exit count saturates at K-1, so average over the actual depth draws.
+  const draws = supervised ? breakdown(modelDepth) : [];
   return {
     extra,
-    meanExtra: (minExtra + extra) / 2,
+    maxExits: exits(cfg.passes),
+    maxTailCalls: exits(cfg.passes) * suffix(modelDepth),
+    meanExtra: draws.length ? draws.reduce((s, d) => s + d.blocks - modelDepth, 0) / draws.length : (minExtra + extra) / 2,
     repeatShare: !extra ? 0 : low === 1 ? (cfg.passes - 1) / cfg.passes : 1,
     calls,
     breakdown,
-    total: (depth: number) => calls(depth, cfg.last_block - cfg.first_block + 1),
+    total: (depth: number) => calls(depth, cfg.last_block - cfg.first_block + 1, suffix(depth)),
   };
 }
 
@@ -117,7 +128,8 @@ export function animaLoopError(proc?: ProcessConfig): string | null {
   if (Object.keys(raw).some(k => !Object.prototype.hasOwnProperty.call(defaultAnimaLoop, k))) {
     return '지원하지 않는 루프 설정 항목이 있습니다. Advanced 설정을 확인하세요.';
   }
-  if (cfg.enabled !== true || typeof cfg.apply_to_samples !== 'boolean' || typeof cfg.random_depth !== 'boolean')
+  if (cfg.enabled !== true || [cfg.apply_to_samples, cfg.random_depth, cfg.input_injection, cfg.deep_supervision]
+    .some(value => typeof value !== 'boolean'))
     return '루프 스위치에는 true 또는 false를 사용하세요.';
   if (!['layer', 'range'].includes(cfg.mode) || !['progress', 'timestep'].includes(cfg.window))
     return '반복 방식과 적용 구간을 확인하세요.';
@@ -135,6 +147,9 @@ export function animaLoopError(proc?: ProcessConfig): string | null {
   if (!whole(cfg.backprop_passes, 0, cfg.passes))
     return '역전파 횟수는 총 통과 횟수 이하의 정수로 입력하세요. 0이면 모든 통과에 역전파합니다.';
   if (!valid(cfg.strength, 0, 1)) return '반복 강도는 0~1 사이로 입력하세요.';
+  if (!valid(cfg.input_injection_strength, 0, 1)) return '입력 재주입 비율은 0~100% 사이로 입력하세요.';
+  if (!valid(cfg.deep_supervision_weight, 0, 1) || cfg.deep_supervision_weight === 1)
+    return '최종 예측의 비중이 남도록 중간 손실 비중은 0% 이상 100% 미만으로 입력하세요.';
   if (!valid(cfg.probability, 0, 1)) return '학습 적용 확률은 0~100% 사이로 입력하세요.';
   if (!whole(cfg.ref_steps, 1, 1000) || !valid(cfg.shift, 0.01, 100))
     return '기준 스텝은 1~1000, Shift는 0.01~100 사이로 입력하세요.';

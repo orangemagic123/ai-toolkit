@@ -5,7 +5,7 @@ from torch.utils.checkpoint import CheckpointPolicy, checkpoint, create_selectiv
 from ..anima.rs import _lokr_dora, _split_topk, _standalone
 from ..anima.rs.routing import (
     LoKrCost, _loop_boundaries, checked_calls, factorized_cost, lokr_cost,
-    memory_budget, reduced_routes, topk_cost,
+    loop_state_bytes, memory_budget, reduced_routes, topk_cost,
 )
 
 
@@ -101,7 +101,9 @@ class JointMemory:
             return empty
         batch, tokens, width = x.shape
         cache = self.replay is not None and not self.replay.disabled
-        key = (batch, tokens, lengths, percent, cache, forward_only, detached)
+        outside = loop_state_bytes(slots, batch, tokens, width)
+        free -= outside
+        key = (batch, tokens, lengths, percent, cache, forward_only, detached, outside)
         old = self.last.get(key)
         if old is None:
             free -= 512 * 2**20

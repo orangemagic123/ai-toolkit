@@ -1051,38 +1051,44 @@ class BaseModel:
         conditional_pred = noise_pred
 
         if do_classifier_free_guidance:
-            # perform guidance
-            noise_pred_uncond, noise_pred_text = noise_pred.chunk(2, dim=0)
-            conditional_pred = noise_pred_text
-            if detach_unconditional:
-                noise_pred_uncond = noise_pred_uncond.detach()
-            noise_pred = noise_pred_uncond + guidance_scale * (
-                noise_pred_text - noise_pred_uncond
-            )
-            if rescale_cfg is not None and rescale_cfg != guidance_scale:
-                with torch.no_grad():
-                    # do cfg at the target rescale so we can match it
-                    target_pred_mean_std = noise_pred_uncond + rescale_cfg * (
-                        noise_pred_text - noise_pred_uncond
-                    )
-                    target_mean = target_pred_mean_std.mean(
-                        [1, 2, 3], keepdim=True).detach()
-                    target_std = target_pred_mean_std.std(
-                        [1, 2, 3], keepdim=True).detach()
+            def guide(noise_pred):
+                # perform guidance
+                noise_pred_uncond, noise_pred_text = noise_pred.chunk(2, dim=0)
+                if detach_unconditional:
+                    noise_pred_uncond = noise_pred_uncond.detach()
+                noise_pred = noise_pred_uncond + guidance_scale * (
+                    noise_pred_text - noise_pred_uncond
+                )
+                if rescale_cfg is not None and rescale_cfg != guidance_scale:
+                    with torch.no_grad():
+                        # do cfg at the target rescale so we can match it
+                        target_pred_mean_std = noise_pred_uncond + rescale_cfg * (
+                            noise_pred_text - noise_pred_uncond
+                        )
+                        target_mean = target_pred_mean_std.mean(
+                            [1, 2, 3], keepdim=True).detach()
+                        target_std = target_pred_mean_std.std(
+                            [1, 2, 3], keepdim=True).detach()
 
-                    pred_mean = noise_pred.mean(
-                        [1, 2, 3], keepdim=True).detach()
-                    pred_std = noise_pred.std([1, 2, 3], keepdim=True).detach()
+                        pred_mean = noise_pred.mean(
+                            [1, 2, 3], keepdim=True).detach()
+                        pred_std = noise_pred.std([1, 2, 3], keepdim=True).detach()
 
-                # match the mean and std
-                noise_pred = (noise_pred - pred_mean) / pred_std
-                noise_pred = (noise_pred * target_std) + target_mean
+                    # match the mean and std
+                    noise_pred = (noise_pred - pred_mean) / pred_std
+                    noise_pred = (noise_pred * target_std) + target_mean
 
-            # https://github.com/huggingface/diffusers/blob/7a91ea6c2b53f94da930a61ed571364022b21044/src/diffusers/pipelines/stable_diffusion_xl/pipeline_stable_diffusion_xl.py#L775
-            if guidance_rescale > 0.0:
-                # Based on 3.4. in https://arxiv.org/pdf/2305.08891.pdf
-                noise_pred = rescale_noise_cfg(
-                    noise_pred, noise_pred_text, guidance_rescale=guidance_rescale)
+                # https://github.com/huggingface/diffusers/blob/7a91ea6c2b53f94da930a61ed571364022b21044/src/diffusers/pipelines/stable_diffusion_xl/pipeline_stable_diffusion_xl.py#L775
+                if guidance_rescale > 0.0:
+                    # Based on 3.4. in https://arxiv.org/pdf/2305.08891.pdf
+                    noise_pred = rescale_noise_cfg(
+                        noise_pred, noise_pred_text, guidance_rescale=guidance_rescale)
+                return noise_pred, noise_pred_text
+
+            noise_pred, conditional_pred = guide(noise_pred)
+            supervision = kwargs.get("loop_supervision")
+            if supervision is not None:
+                supervision.transform(lambda value: guide(value)[0])
 
         if return_conditional_pred:
             return noise_pred, conditional_pred

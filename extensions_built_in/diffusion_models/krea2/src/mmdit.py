@@ -647,7 +647,10 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
                         kv_cache=blockkv,
                     )
 
-        final = self.last(combined, t)
-        output = final[:, txtlen : txtlen + imglen - reflen, :]
+        def readout(hidden):
+            return self.last(hidden, t)[:, txtlen : txtlen + imglen - reflen, :]
 
+        output = readout(combined)
+        if joint_prediction is not None and joint_prediction.supervision is not None:
+            joint_prediction.supervision.decode(readout)
         return output

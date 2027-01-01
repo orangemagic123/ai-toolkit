@@ -1,4 +1,4 @@
-"""Training-only image token reduction for the 28-block Anima Base transformer.
+"""Per-visit dispatch for Anima Base token reduction and shared auxiliary exits.
 
 Enter only for a training prediction. A checkpoint captures the individual block
 and its already reduced inputs, so backward never resamples or repeats a fold.
@@ -7,7 +7,7 @@ from contextlib import contextmanager
 
 import torch
 
-from .training_loop import _Reuse
+from .training_loop import _Reuse, planned_visits
 
 
 def check_transformer(transformer):
@@ -52,17 +52,19 @@ _LEVELS = (0,) * 2 + (1,) * 2 + (2,) * 18 + (1,) * 4 + (0,) * 2
 class _ReducedForward:
     """Own one prediction's grids. Only the final per-visit call is checkpointed."""
 
-    def __init__(self, blocks, h, w, rng, checkpoint, planner=None):
+    def __init__(self, blocks, h, w, rng, checkpoint, planner=None, *, dense=False, supervision=None):
         self.blocks = blocks
+        self.supervision = supervision
+        self.levels = (0,) * len(blocks) if dense else _LEVELS
+        self.dense = dense
         self.grids = ((h, w), ((h + 1) // 2, (w + 1) // 2))
         first = h * w
         if rng is None:
             sizes = (first, self.grids[1][0] * self.grids[1][1], ((h + 3) // 4) * ((w + 3) // 4))
         else:
             sizes = (first, (first + 3) // 4, (first + 15) // 16)
-        self.visits = tuple(b.visit_indices(i) if isinstance(b, _Reuse) else (i,)
-                            for i, b in enumerate(blocks))
-        self.lengths = tuple(tuple(sizes[_LEVELS[j]] for j in group) for group in self.visits)
+        self.visits = planned_visits(blocks, supervision)
+        self.lengths = tuple(tuple(sizes[self.levels[j]] for j in group) for group in self.visits)
         self.rng = rng
         self.routes = {}
         self.phases = {}
@@ -107,20 +109,23 @@ class _ReducedForward:
         if i >= len(self.blocks) or block is not self.blocks[i]:
             raise RuntimeError("Anima Fold/Route received unexpected block order")
         self.index += 1
-        if any(t is not None for t in rest):
+        if not self.dense and any(t is not None for t in rest):
             raise ValueError("Anima Fold/Route does not support extra positional, mask or ControlNet block inputs")
         if i == 0:
-            if (x.ndim != 3 or x.shape[1] != self.lengths[0][0]
+            if not self.dense and (x.ndim != 3 or x.shape[1] != self.lengths[0][0]
                     or not isinstance(rope, tuple) or len(rope) != 2
                     or any(t.ndim != 2 or t.shape[0] != x.shape[1] for t in rope)
                     or timestep.ndim != 2 or temb.ndim != 2):
                 raise ValueError("Anima Fold/Route requires a single image grid and per-image timestep")
             self.phases[0] = rope
+            self.output_condition = (timestep, temb)
             if self.planner is not None:
                 self.dispatch = self.planner((x, text, timestep, temb, rope, *rest), self.lengths)
 
         # Layer lerp needs the input and output at the same resolution.
-        state = self._move((x, *self.stack), _LEVELS[i])
+        level = self.levels[i]
+        state = self._move((x, *self.stack), level)
+        observe = self.supervision.observer(i, state[1:]) if self.supervision is not None else None
         checkpoint = self.checkpoint
         if self.dispatch is None and hasattr(checkpoint, "for_slot"):
             checkpoint = checkpoint.for_slot(i, len(self.blocks))
@@ -140,20 +145,27 @@ class _ReducedForward:
             positions = iter(self.visits[i])
 
             def invoke(fn, current):
-                level = _LEVELS[next(positions)]
+                level = self.levels[next(positions)]
                 hidden, *skips = self._move(current, level)
                 return (visit(fn, hidden, level), *skips)
 
             # Only skip pairs that bypass every visit are outside the loop
             # state. Their gradients must survive a truncated Range.
-            outer_pairs = min(_LEVELS[j] for j in self.visits[i])
-            result = block.run(state, invoke, outer_pairs=outer_pairs)
+            outer_pairs = min(self.levels[j] for j in self.visits[i])
+            result = block.run(
+                state, invoke, outer_pairs=outer_pairs,
+                align_input=lambda current: self._move(current, self.levels[block.opt.first_block]),
+                observe=observe,
+            )
             self.stack = result[1:]
             return result[0]
         self.stack = state[1:]
         if isinstance(block, _Reuse):
-            return block.run(state[0], lambda fn, hidden: visit(fn, hidden, _LEVELS[i]))
-        return visit(block, state[0], _LEVELS[i])
+            return block.run(state[0], lambda fn, hidden: visit(fn, hidden, level), observe=observe)
+        output = visit(block, state[0], level)
+        if self.supervision is not None:
+            self.supervision.advance(i, self._move, level, lambda x: visit(block, x, level))
+        return output
 
 
 class TokenFolding:
@@ -195,36 +207,53 @@ class TokenFolding:
             self.direct = False
             self.log("[Anima Fold] OOM: restoring configured checkpointing for remaining reduced steps")
 
-    @contextmanager
-    def for_prediction(self, transformer, latent):
-        if not self.active or not torch.is_grad_enabled():
-            yield
-            return
-        if latent.ndim != 5 or latent.shape[2] != 1 or any(n % 2 for n in latent.shape[-2:]):
-            raise ValueError("Anima Fold/Route expects single images with even VAE latent dimensions")
-        if self.mode == "route" and self.rng is None:
-            # A private stream per absolute step, advancing with each microbatch.
-            # Do not perturb the noise or timestep RNG or draw again on replay.
-            self.rng = torch.Generator(device=latent.device).manual_seed((self.seed + self.step) % (2**64))
-        h, w = latent.shape[-2:]
-        # Cosmos enters its per-block dispatcher only when this flag is on.
-        # Restore exactly what was present, including the RS planner or no hook.
-        prior = transformer.gradient_checkpointing
-        had_func = "_gradient_checkpointing_func" in vars(transformer)
-        original = getattr(transformer, "_gradient_checkpointing_func", None)
-        checkpoint = None if self.direct else self.checkpoint
-        planner = getattr(original, "begin_reduced", None) if checkpoint is not None else None
-        dispatch = _ReducedForward(transformer.transformer_blocks, h // 2, w // 2, self.rng,
-                                   checkpoint, planner)
-        try:
-            transformer.gradient_checkpointing = True
-            transformer._gradient_checkpointing_func = dispatch
-            yield
-            if dispatch.index != 28 or dispatch.stack or dispatch.ordinal != sum(map(len, dispatch.visits)):
-                raise RuntimeError("Anima Fold/Route did not traverse all 28 Cosmos blocks and scheduled visits")
-        finally:
-            transformer.gradient_checkpointing = prior
-            if had_func:
-                transformer._gradient_checkpointing_func = original
-            else:
-                del transformer._gradient_checkpointing_func
+    def for_prediction(self, transformer, latent, supervision=None):
+        return prediction_scope(transformer, latent, self, supervision)
+
+
+@contextmanager
+def prediction_scope(transformer, latent, folding=None, supervision=None):
+    """Use the same visit scheduler on a reduced grid or during a dense tail."""
+    reduced = folding is not None and folding.active
+    if not torch.is_grad_enabled() or (not reduced and supervision is None):
+        yield
+        return
+    pt, ph, pw = transformer.config.patch_size
+    h, w = latent.shape[-2:]
+    if latent.ndim != 5 or pt != 1 or latent.shape[2] != 1 or h % ph or w % pw:
+        raise ValueError("Anima Fold/Route and supervision require single images aligned to the patch size")
+    if reduced and folding.mode == "route" and folding.rng is None:
+        # A private stream per absolute step. All exits share the same routes.
+        folding.rng = torch.Generator(device=latent.device).manual_seed((folding.seed + folding.step) % (2**64))
+    # Cosmos enters its per-block dispatcher only when this flag is on.
+    # Restore exactly what was present, including the RS planner or no hook.
+    prior = transformer.gradient_checkpointing
+    had_func = "_gradient_checkpointing_func" in vars(transformer)
+    original = getattr(transformer, "_gradient_checkpointing_func", None)
+    checkpoint = original if prior else None
+    if reduced:
+        checkpoint = None if folding.direct else folding.checkpoint
+    planner = getattr(original, "begin_reduced", None) if checkpoint is not None else None
+    blocks = transformer.transformer_blocks
+    dispatch = _ReducedForward(blocks, h // ph, w // pw, folding.rng if reduced else None,
+                               checkpoint, planner, dense=not reduced, supervision=supervision)
+    try:
+        transformer.gradient_checkpointing = True
+        transformer._gradient_checkpointing_func = dispatch
+        yield
+        if dispatch.index != len(blocks) or dispatch.stack or dispatch.ordinal != sum(map(len, dispatch.visits)):
+            raise RuntimeError(f"Anima did not traverse all {len(blocks)} Cosmos blocks and scheduled visits")
+        if supervision is not None:
+            def readout(hidden):
+                # Cosmos uses (patch_h, patch_w, patch_t, channel) for unpatchify.
+                tokens = transformer.proj_out(transformer.norm_out(hidden, *dispatch.output_condition))
+                grid = tokens.unflatten(2, (ph, pw, -1)).unflatten(1, (h // ph, w // pw))
+                return grid.permute(0, 5, 1, 3, 2, 4).reshape(tokens.shape[0], -1, h, w)
+
+            supervision.decode(readout, dispatch._move)
+    finally:
+        transformer.gradient_checkpointing = prior
+        if had_func:
+            transformer._gradient_checkpointing_func = original
+        else:
+            del transformer._gradient_checkpointing_func

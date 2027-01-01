@@ -255,6 +255,17 @@ def reduced_routes(free, reserve_mib, batch, lengths, context, width, rank, chec
     return frozenset(bypass), frozenset(kept)
 
 
+def loop_state_bytes(blocks, batch, tokens, width):
+    """Extra BF16 reserve outside per-visit checkpoints, even at a final-block exit."""
+    for block in blocks:
+        if isinstance(block, _Reuse) and block.slot == block.opt.last_block:
+            # One live input anchor. Each extra readout can retain grid skips,
+            # restored tokens, output normalization and projection/loss buffers.
+            grids = int(block.opt.inject) + 6 * block.supervised_passes
+            return grids * 2 * batch * tokens * width
+    return 0
+
+
 def _loop_boundaries(blocks, counts):
     """Return forward-only calls and the first differentiable calls after a cut."""
     forward_only, detached = set(), set()
@@ -367,8 +378,10 @@ class AdaptiveCheckpoints:
         checked = checked_calls(counts, pct) - forward_only
         cache = (self.replay is not None and not self.replay.disabled and tokens >= 1024
                  and text.shape[1] < tokens and not any(arg is not None for arg in args[5:]))
+        outside = loop_state_bytes(self.blocks, batch, tokens, width) if looping else 0
+        free -= outside
         key = (batch, tokens, text.shape[1], pct, cache, lengths if lengths is not None else counts,
-               forward_only, detached)
+               forward_only, detached, outside)
         old = self.last.get(key)
         # The first visit to a bucket may need new allocator segments during
         # backward. Reserve a little more until we can observe fragmentation.
@@ -464,18 +477,18 @@ class AdaptiveCheckpoints:
                 self._plan(args)
         key = id(fn)
         split = key in self.loop_checked
-        if isinstance(fn, _Reuse) and fn.opt.forward_only_passes:
+        if isinstance(fn, _Reuse) and (fn.opt.forward_only_passes or fn.anchor is not None):
             # Even before warm-up, without telemetry or after an OOM, never
             # checkpoint the whole truncated recurrence and replay its prefix.
             pct = self.control.percent if self.control is not None else 100
-            if fn.prefix_only or fn.slot not in checkpoint_indices(len(self.blocks), pct):
+            if (fn.prefix_only and fn.forward_only_visits) or fn.slot not in checkpoint_indices(len(self.blocks), pct):
                 return fn(*args, **kwargs)
             split = True
         if split:
             # Checkpoint the original compiled block, never the temporary loop
             # wrapper. Each visit owns its own selective checkpoint context.
             def invoke(visit, block, inputs, kw):
-                return self._dispatch((key, visit), block, inputs, kw, self.inner)
+                return self._dispatch(key if fn.call_count == 1 else (key, visit), block, inputs, kw, self.inner)
 
             return fn.run_checkpointed(args, kwargs, invoke)
         return self._dispatch(key, fn, args, kwargs, self.original)
