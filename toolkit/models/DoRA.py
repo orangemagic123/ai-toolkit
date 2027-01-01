@@ -171,6 +171,11 @@ class DoRAModule(ToolkitModuleMixin, ExtractableModuleMixin, torch.nn.Module):
         ):
             return self.org_forward(x, *args, **kwargs)
 
+        compact = getattr(self, "_anima_rs_factorized", None)
+        if (compact is not None and self.training and torch.is_grad_enabled()
+                and not args and not kwargs and x.ndim == 3 and x.dtype == self.org_module[0].weight.dtype):
+            return compact(self, x)
+
         base_output = self.org_forward(x, *args, **kwargs)
 
         if isinstance(x, (QTensor, QBytesTensor)):
@@ -205,15 +210,33 @@ class DoRAModule(ToolkitModuleMixin, ExtractableModuleMixin, torch.nn.Module):
         scaled_lora_output = broadcast_and_multiply(lora_output, multiplier)
         scaled_lora_output = scaled_lora_output.to(base_output.dtype)
 
+        magnitude_scale = self._magnitude_scale(base_output, multiplier, use_mixed_precision)
+
+        # The base result is already available. Reuse it exactly as PEFT DoRA
+        # does instead of running a second full-rank F.linear over the activation.
+        # Bias is not part of the directional weight and must remain unscaled.
+        base_direction = base_output
+        bias = self.get_orig_bias()
+        if bias is not None:
+            bias = bias.to(device=base_output.device, dtype=base_output.dtype)
+            base_direction = base_direction - bias.view_as(magnitude_scale)
+
+        dora_delta = (
+            (magnitude_scale - 1.0) * base_direction
+            + magnitude_scale * scaled_lora_output
+        )
+        return base_output + dora_delta
+
+    def _magnitude_scale(self, base_output, multiplier, use_mixed_precision):
         # Weight-space DoRA normalization cannot vary per sample. Preserve the
         # existing mean-multiplier behavior for split-batch adapter strengths.
         norm_multiplier = multiplier.mean()
         norm_compute_dtype = (
-            compute_dtype if use_mixed_precision else self.lora_down.weight.dtype
+            base_output.dtype if use_mixed_precision else self.lora_down.weight.dtype
         )
         weight_norm = self._get_weight_norm_factorized(
             multiplier=norm_multiplier,
-            device=lora_output.device,
+            device=base_output.device,
             compute_dtype=norm_compute_dtype,
             use_autocast=use_mixed_precision,
         )
@@ -225,22 +248,7 @@ class DoRAModule(ToolkitModuleMixin, ExtractableModuleMixin, torch.nn.Module):
         ) / weight_norm
         magnitude_scale = magnitude_scale.to(base_output.dtype)
         view_shape = (1,) * (base_output.dim() - 1) + (-1,)
-        magnitude_scale = magnitude_scale.view(view_shape)
-
-        # The base result is already available. Reuse it exactly as PEFT DoRA
-        # does instead of running a second full-rank F.linear over the activation.
-        # Bias is not part of the directional weight and must remain unscaled.
-        base_direction = base_output
-        bias = self.get_orig_bias()
-        if bias is not None:
-            bias = bias.to(device=base_output.device, dtype=base_output.dtype)
-            base_direction = base_direction - bias.view(view_shape)
-
-        dora_delta = (
-            (magnitude_scale - 1.0) * base_direction
-            + magnitude_scale * scaled_lora_output
-        )
-        return base_output + dora_delta
+        return magnitude_scale.view(view_shape)
 
     def apply_dora(self, x, scaled_lora_weight):
         # Retained for compatibility with older external callers. The normal

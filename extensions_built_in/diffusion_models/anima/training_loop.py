@@ -93,6 +93,14 @@ class LoopSettings:
             raise ValueError(f"train.anima_loop: last_block {self.last_block} outside loaded model (0..{n - 1})")
 
 
+def _pairwise(fn, left, right):
+    # Reduced Range loops carry the live skip tensors as well as the current
+    # tokens. Interpolate and mask both, or an inactive row can change on unfold.
+    if isinstance(left, tuple):
+        return tuple(a if a is b else fn(a, b) for a, b in zip(left, right, strict=True))
+    return fn(left, right)
+
+
 class _Reuse(nn.Module):
     """Bind the original blocks and mask to this forward, including checkpoint replay."""
 
@@ -109,6 +117,12 @@ class _Reuse(nn.Module):
         # In range mode all but the last block of the first pass have already
         # run in their ordinary transformer slots.
         return 1 + (self.opt.passes - 1) * len(self.blocks)
+
+    def visit_indices(self, slot):
+        """Original block positions in the order run() will invoke them."""
+        if self.opt.mode == "layer":
+            return (slot,) * self.call_count
+        return (slot,) + tuple(range(self.opt.first_block, slot + 1)) * (self.opt.passes - 1)
 
     def forward(self, hidden_states, *args, **kwargs):
         return self.run(hidden_states, lambda block, x: block(x, *args, **kwargs))
@@ -130,12 +144,16 @@ class _Reuse(nn.Module):
                 z = result
                 for block in self.blocks:
                     z = invoke(block, z)
-                result = z if opt.strength == 1 else torch.lerp(result, z, opt.strength)
+                result = z if opt.strength == 1 else _pairwise(
+                    lambda a, b: torch.lerp(a, b, opt.strength), result, z)
         if self.mask is None:
             return result
         # When examples have different t, the inactive rows keep the normal output.
-        mask = self.mask.view(-1, *([1] * (result.ndim - 1)))
-        return torch.where(mask.to(result.device), result, first_output)
+        def select(active, ordinary):
+            mask = self.mask.view(-1, *([1] * (active.ndim - 1)))
+            return torch.where(mask.to(active.device), active, ordinary)
+
+        return _pairwise(select, result, first_output)
 
 
 @contextmanager

@@ -58,6 +58,9 @@ class ResolutionCheckpointing:
         # A selected composite block can checkpoint its inner calls separately.
         # Do not re-select them by their positions in the outer ModuleList.
         checkpoint.for_selected_block = original
+        # Fold/Route invokes the original blocks while a Loop slot is wrapped.
+        # Resolve by outer position before running the individual visits.
+        checkpoint.for_slot = lambda i, n: original if i in checkpoint_indices(n, self.percent) else None
         return checkpoint
 
     def install(self, model, log):

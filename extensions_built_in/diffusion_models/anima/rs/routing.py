@@ -34,6 +34,9 @@ def memory_budget(device):
 class LoKrCost(NamedTuple):
     per_block: int
     workspace: int
+    image: int = 0
+    text: int = 0
+    outside: int = 0
 
 
 class TopKCost(NamedTuple):
@@ -122,6 +125,57 @@ def lokr_cost(blocks, layers):
     return LoKrCost(per_block, per_block + 16 * largest + gradients)
 
 
+def factorized_cost(blocks, layers):
+    """Budget actual LoKr factors or DoRA activations, including filtered KV."""
+    costs, casts = {}, {}
+    gradients = 0
+    for adapter in layers:
+        layer = adapter.org_module[0]
+        params = [p for p in adapter.parameters() if p.requires_grad]
+        gradients += sum(p.nbytes for p in params)
+        casts[layer] = 2 * sum(p.numel() for p in params)
+        compact = getattr(adapter, "_anima_rs_factorized", None) is not None
+        if getattr(adapter, "_fast_linear", False):
+            # Full LoKr uses a sentinel lora_dim, never a token dimension.
+            features = adapter._in_m * adapter._out_k
+            if not adapter.use_w2:
+                features += adapter._in_m * adapter.lokr_w2_a.size(-1)
+            costs[layer] = 0 if compact else 2 * features
+        else:
+            # Magnitude gradients need the base and, unless reconstructed,
+            # the scaled residual. The down projection is always retained.
+            costs[layer] = 2 * (adapter.lora_dim + (1 if compact else 2) * layer.out_features)
+            casts[layer] += 12 * layer.out_features
+    remaining = set(costs)
+    image = text = per_block = 0
+    for block in blocks:
+        selected = costs.keys() & set(block.modules())
+        remaining.difference_update(selected)
+        kv = {block.attn2.to_k, block.attn2.to_v}
+        image = max(image, sum(costs[m] for m in selected - kv))
+        text = max(text, sum(costs[m] for m in selected & kv))
+        per_block = max(per_block, sum(casts[m] for m in selected))
+    return LoKrCost(per_block, gradients + sum(casts.values()), image, text, sum(costs[m] for m in remaining))
+
+
+def _activation_cost(batch, tokens, context, width, rank, compact, lokr, topk):
+    image = 2 * batch * tokens * width
+    text = 2 * batch * context * width
+    # Compact MLP backward regenerates the GELU output. Scratch is shared
+    # across visits; the saved tensors remain live for each direct call.
+    workspace = max(384 * _MIB, 32 * image + 4 * text)
+    saved = (23 if compact else 27) * image + 4 * text + 2 * batch * (8 * tokens + 2 * context) * rank
+    if lokr is not None:
+        activations = batch * (tokens * lokr.image + context * lokr.text)
+        workspace += lokr.workspace + activations + batch * max(tokens, context) * lokr.outside
+        saved += lokr.per_block + activations
+    if topk is not None:
+        topk_block, scratch = topk.estimate(batch, tokens, context)
+        workspace += scratch
+        saved += topk_block
+    return image, saved, workspace
+
+
 def plan_counts(free, reserve_mib, batch, tokens, context, width, depth, rank, *,
                 compact=False, minimum=0, cache=False, lokr=None, topk=None, looping=False):
     """Conservative BF16 cost model calibrated on Cosmos, including trainable AdaLN.
@@ -130,25 +184,13 @@ def plan_counts(free, reserve_mib, batch, tokens, context, width, depth, rank, *
     checkpoint still retains one input. Leave space for a transient backward
     workspace in addition to the user's headroom for the optimizer and allocator.
     """
-    image = 2 * batch * tokens * width
-    text = 2 * batch * context * width
+    image, per_block, workspace = _activation_cost(batch, tokens, context, width, rank, compact, lokr, topk)
     checkpoint_inputs = depth * image
-    workspace = max(384 * _MIB, 32 * image + 4 * text)
     if looping:
         # Depth already counts each visit. Also allow for the original
         # output, interpolation and mixed-row selection live at the same time.
         workspace += 3 * image
     spare = free - reserve_mib * _MIB - workspace - checkpoint_inputs
-    # 4D GELU outputs are regenerated in the compact MLP. The attention and
-    # residual tensors still need a full per-layer allowance.
-    per_block = (23 if compact else 27) * image + 4 * text + 2 * batch * (8 * tokens + 2 * context) * rank
-    if lokr is not None:
-        spare -= lokr.workspace
-        per_block += lokr.per_block
-    if topk is not None:
-        topk_block, scratch = topk.estimate(batch, tokens, context)
-        spare -= scratch
-        per_block += topk_block
     if not cache:
         return max(minimum, min(depth, spare // per_block)), 0
     # Keep one checkpoint-local self-attention result and its log-sum-exp
@@ -159,6 +201,50 @@ def plan_counts(free, reserve_mib, batch, tokens, context, width, depth, rank, *
     kept = min(depth - minimum, left // cost)
     upgrades = min(kept, (left - kept * cost) // (per_block - cost))
     return minimum + upgrades, kept - upgrades
+
+
+def reduced_routes(free, reserve_mib, batch, lengths, context, width, rank, checked, *,
+                   compact=False, cache=False, first_grad=True, lokr=None, topk=None):
+    """Choose visit ordinals, not block IDs. Each grid has a different cost.
+
+    lengths is grouped by outer slot so a repeated Range can traverse multiple
+    grids while still respecting the user's resolution checkpoint selection.
+    """
+    tokens = tuple(n for group in lengths for n in group)
+    costs = {n: _activation_cost(batch, n, context, width, rank, compact, lokr, topk)
+             for n in set(tokens)}
+    peak, _, workspace = costs[max(tokens)]
+    # The two skip pairs, position tensors, and temporary expansion/selection
+    # tensors remain outside the individual checkpoints.
+    left = free - reserve_mib * _MIB - workspace - 4 * peak
+    if len(tokens) > len(lengths):
+        left -= 6 * peak  # initial and interpolated states, including skip rows
+    for i, n in enumerate(tokens):
+        image, saved, _ = costs[n]
+        left -= image
+        if i not in checked:
+            left -= saved
+    bypass, kept = set(), {}
+    if cache:
+        # The SDPA policy distinguishes self from cross by sequence lengths.
+        # In particular a 256-token coarse grid must not cache a 512-token KV.
+        for i in sorted(checked, key=lambda j: (tokens[j], j), reverse=True):
+            n = tokens[i]
+            if n < 1024 or n <= context or (i == 0 and not first_grad):
+                continue
+            image = costs[n][0]
+            price = image + image // 8
+            if price <= left:
+                kept[i] = price
+                left -= price
+    # Prefer cheap coarse visits, then the suffix freed early in backward.
+    for i in sorted(checked, key=lambda j: (tokens[j], -j)):
+        upgrade = costs[tokens[i]][1] - kept.get(i, 0)
+        if upgrade <= left:
+            left -= upgrade
+            kept.pop(i, None)
+            bypass.add(i)
+    return frozenset(bypass), frozenset(kept)
 
 
 @lru_cache(maxsize=256)
@@ -219,7 +305,7 @@ class AdaptiveCheckpoints:
             self._clear_routes()
             self.log("[Anima RS] OOM: reverting to configured checkpointing for the rest of this job")
 
-    def _plan(self, args):
+    def _plan(self, args, lengths=None):
         pct = self.control.percent if self.control is not None else 100
         if not pct or len(args) < 2:
             return
@@ -231,10 +317,11 @@ class AdaptiveCheckpoints:
             return
         # Loop scope changes the live list only for predictions that actually
         # repeat. A mixed row mask still executes each call on the full batch.
-        counts = tuple(b.call_count if isinstance(b, _Reuse) else 1 for b in self.blocks)
+        counts = (tuple(map(len, lengths)) if lengths is not None else
+                  tuple(b.call_count if isinstance(b, _Reuse) else 1 for b in self.blocks))
         depth = sum(counts)
         looping = depth != len(counts)
-        if looping:
+        if looping and lengths is None:
             # Even during warm-up, split a selected range into one checkpoint
             # per call so backward never has to materialize the whole range.
             self.loop_checked = frozenset(id(self.blocks[i]) for i in checkpoint_indices(len(counts), pct)
@@ -256,7 +343,7 @@ class AdaptiveCheckpoints:
         checked = checked_calls(counts, pct)
         cache = (self.replay is not None and not self.replay.disabled and tokens >= 1024
                  and text.shape[1] < tokens and not any(arg is not None for arg in args[5:]))
-        key = (batch, tokens, text.shape[1], pct, cache, counts)
+        key = (batch, tokens, text.shape[1], pct, cache, lengths if lengths is not None else counts)
         old = self.last.get(key)
         # The first visit to a bucket may need new allocator segments during
         # backward. Reserve a little more until we can observe fragmentation.
@@ -266,6 +353,13 @@ class AdaptiveCheckpoints:
             # Repeated visits share master gradients, but can retain separate
             # BF16 casts of the same projection until the enclosing backward.
             free -= (depth - len(counts)) * self.topk.cast_per_block
+        if lengths is not None:
+            self.bypass, self.cached = reduced_routes(
+                free, self.reserve_mib, batch, lengths, text.shape[1], width, self.rank, checked,
+                compact=self.compact, cache=cache, first_grad=x.requires_grad, lokr=self.lokr, topk=self.topk,
+            )
+            self._report(key, old, batch, tokens, text.shape[1], pct, counts, checked, lengths)
+            return
         affordable, retained = plan_counts(
             free, self.reserve_mib, batch, tokens, text.shape[1], width, depth, self.rank,
             compact=self.compact, minimum=depth - len(checked), cache=cache,
@@ -290,16 +384,36 @@ class AdaptiveCheckpoints:
         if not x.requires_grad:
             candidates = candidates - {0}
         self.cached = frozenset(keys[i] for i in sorted(candidates, reverse=True)[:retained])
-        retained = len(self.cached)
+        self._report(key, old, batch, tokens, text.shape[1], pct, counts, checked)
+
+    def _report(self, key, old, batch, tokens, context, pct, counts, checked, lengths=None):
+        depth = sum(counts)
+        replay = len(checked) - len(self.bypass)
+        affordable, retained = depth - replay, len(self.cached)
         if old != (affordable, retained):
             if len(self.last) >= 128:
                 self.last.clear()
             self.last[key] = (affordable, retained)
-            replay = len(checked) - len(extra)
-            self.log(f"[Anima RS] batch={batch}, tokens={tokens}, text={text.shape[1]}, "
+            self.log(f"[Anima RS] batch={batch}, tokens={tokens}, text={context}, "
                      f"direct={depth - replay}/{depth}, checkpoint={replay}, cache_self={retained}, "
                      f"configured={pct}%, headroom={self.reserve_mib} MiB"
-                     + (f", loop_extra={depth - len(counts)}" if looping else ""))
+                     + (f", loop_extra={depth - len(counts)}" if depth > len(counts) else "")
+                     + (f", reduced_tokens={sum(map(sum, lengths))}" if lengths is not None else ""))
+
+    def begin_reduced(self, args, lengths):
+        """Fold/Route runs outside autograd replay and hands us plain blocks."""
+        self._clear_routes()
+        pct = self.control.percent if self.control is not None else 100
+        checked = checked_calls(tuple(map(len, lengths)), pct)
+        if not self.disabled and self.blocks[0].training and torch.is_grad_enabled():
+            self._plan(args, lengths)
+
+        def dispatch(ordinal, fn, inputs):
+            if ordinal not in checked:
+                return fn(*inputs)
+            return self._dispatch(ordinal, fn, inputs, {}, self.inner)
+
+        return dispatch
 
     def _dispatch(self, key, fn, args, kwargs, checkpoint):
         if key in self.bypass:

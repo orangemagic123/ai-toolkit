@@ -71,8 +71,6 @@ class AnimaOptions:
             loop = getattr(train, "anima_loop", None)
             if loop is not None and not isinstance(loop, dict):
                 raise ValueError("train.anima_loop must be a mapping")
-            if loop and loop.get("enabled"):
-                raise ValueError("Disable Anima Loop before using Anima token reduction")
             if model.compile and not model.block_compile:
                 raise ValueError("Anima token reduction requires block compilation or Compile Model off")
             if model.layer_offloading and getattr(model, "layer_offloading_transformer_percent", 1) > 0:

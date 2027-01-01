@@ -75,7 +75,9 @@ class AnimaFoldTest(unittest.TestCase):
         opt.configure(model, train, NS())
         with self.assertRaisesRegex(ValueError, "fold_dense_tail"):
             TokenFolding(TinyCosmos(), opt, 11, lambda _: None)
-        for o, key, value in ((train, "anima_loop", {"enabled": True}),
+        train.anima_loop = {"enabled": True}
+        opt.configure(model, train, NS())
+        for o, key, value in ((train, "anima_loop", "invalid"),
                               (model, "compile", True), (model, "layer_offloading", True)):
             old = getattr(o, key)
             setattr(o, key, value)

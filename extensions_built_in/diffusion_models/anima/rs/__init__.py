@@ -5,14 +5,23 @@ import torch
 from diffusers.models.transformers.transformer_cosmos import CosmosTransformerBlock
 
 from toolkit.lora_special import LoRAModule, TopKLoRAModule
+from toolkit.models.DoRA import DoRAModule
 from toolkit.models.lokr import LokrModule
 from toolkit.topk_lora import TopKConfig
 from ..optimizations import AnimaAttention
-from .routing import AdaptiveCheckpoints, lokr_cost, topk_cost
+from .routing import AdaptiveCheckpoints, factorized_cost, lokr_cost, topk_cost
 
 
 def _lokr_dora(layers):
     return bool(layers) and all(type(layer) is LokrModule and layer.weight_decompose for layer in layers)
+
+
+def _standalone(layers):
+    if layers and all(type(l) is LokrModule and not l.weight_decompose and l._fast_linear for l in layers):
+        return "LoKr"
+    if layers and all(type(l) is DoRAModule and l.nora_mode != "continuous" for l in layers):
+        return "DoRA"
+    return None
 
 
 def _split_topk(layers):
@@ -28,7 +37,7 @@ def _supported_adapters(network):
         return False
     opt = getattr(network, "topk_lora", None)
     if opt is None:
-        return _lokr_dora(layers) or all(
+        return _lokr_dora(layers) or _standalone(layers) is not None or all(
             type(l) is LoRAModule and not l.full_rank and l.nora_mode != "continuous" and l.lora_dim <= 256
             for l in layers)
     if not isinstance(opt, TopKConfig):
@@ -58,7 +67,7 @@ def _unsupported(transformer, network, train, device):
            for b in blocks):
         return "requires BF16 Cosmos attention with width 2048"
     if not _supported_adapters(network):
-        return "requires regular LoRA (rank up to 256), TopKLoRA or LoKr + DoRA with optional TopKLoRA"
+        return "requires regular LoRA (rank up to 256), LoKr, DoRA, TopKLoRA or LoKr + DoRA with optional TopKLoRA"
     if getattr(train, "train_text_encoder", False) or any(p.requires_grad for p in transformer.parameters()):
         return "requires frozen base weights and text encoder"
     return None
@@ -127,6 +136,9 @@ def install_kernels(transformer, options, device, log, *, network=None):
             if _lokr_dora(layers):
                 from .lokr import install_lokr
                 return install_lokr(transformer, layers, log, device)
+            if _standalone(layers):
+                from .factorized import install_factorized
+                return install_factorized(transformer, layers, log, device)
             from .adapters import install_adapters
             compact = install_adapters(transformer, log, device)
         else:
@@ -156,15 +168,17 @@ def install_rs(transformer, network, train, options, backend, device, checkpoint
         routed, layers = _split_topk(layers)
         topk = topk_cost(transformer.transformer_blocks, routed, network.topk_lora)
         log(f"[Anima RS] TopKLoRA rank={topk.rank}, bytes per image/text token={topk.image}/{topk.text}")
-    if topk is not None or _lokr_dora(layers):
+    standalone = _standalone(layers)
+    if topk is not None or _lokr_dora(layers) or standalone:
         # Full LoKr stores a sentinel in lora_dim. Its trainable matrices
         # and temporary DoRA weights have no LoRA rank axis.
         rank = 0
         warmup = max(1, getattr(train, "gradient_accumulation", 1),
                      getattr(train, "gradient_accumulation_steps", 1))
         if layers:
-            cost = lokr_cost(transformer.transformer_blocks, layers)
-            log(f"[Anima RS] LoKr+DoRA additional memory: {cost.per_block / 2**20:.1f} MiB/block, "
+            estimate = factorized_cost if standalone else lokr_cost
+            cost = estimate(transformer.transformer_blocks, layers)
+            log(f"[Anima RS] {standalone or 'LoKr+DoRA'} additional memory: {cost.per_block / 2**20:.1f} MiB/block, "
                 f"{cost.workspace / 2**20:.1f} MiB workspace, warm-up={warmup} passes")
     else:
         rank = max(l.lora_dim for l in layers)
