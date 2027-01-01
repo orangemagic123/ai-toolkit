@@ -55,10 +55,14 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
   else if (dora) rsAdapter = 'DoRA';
   else if (regularLora) rsAdapter = 'LoRA';
   const loop = { ...defaultAnimaLoop, ...proc.train.anima_loop };
-  const { extra, calls, total } = loopProfile(loop);
+  const { extra, calls, total, maxExits } = loopProfile(loop, depth);
   const reduced = cfg.fold_mode !== 'off';
-  const overlap = (start: number, end: number) =>
-    Math.max(0, Math.min(loop.last_block, end) - Math.max(loop.first_block, start) + 1);
+  // Half-open ranges of original block indices at the same grid resolution.
+  const gridCalls = (...spans: [number, number][]) => {
+    const count = (first: number, end: number) => spans.reduce((n, [lo, hi]) =>
+      n + Math.max(0, Math.min(end, hi) - Math.max(first, lo)), 0);
+    return calls(count(0, depth), count(loop.first_block, loop.last_block + 1), count(loop.last_block + 1, depth));
+  };
   const scale = moss ? 1.5 : 1;
   const [a, b, c, d] = [2, 4, 22, 26].map(n => n * scale);
   const rsUnsupported = !reducible ||
@@ -130,8 +134,11 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
               {reduced && (
                 <p className="tabular-nums">
                   {cfg.fold_mode === 'fold' ? 'Fold' : 'Route'}
-                  {` · 전체 토큰 ${calls(depth - d + a, overlap(0, a - 1) + overlap(d, depth - 1))}회 · 약 1/4 토큰 ${calls(b - a + d - c, overlap(a, b - 1) + overlap(c, d - 1))}회 · 약 1/16 토큰 ${calls(c - b, overlap(b, c - 1))}회`}
+                  {` · 전체 토큰 ${gridCalls([0, a], [d, depth])}회 · 약 1/4 토큰 ${gridCalls([a, b], [c, d])}회 · 약 1/16 토큰 ${gridCalls([b, c])}회`}
                 </p>
+              )}
+              {maxExits > 0 && (
+                <p>{`중간 예측 최대 ${maxExits}개에 필요한 뒤쪽 블록의 호출도 합산합니다. 중간 손실은 반복 대상에만 적용합니다.`}</p>
               )}
               {extra > 0 && loop.backprop_passes > 0 && loop.backprop_passes < loop.passes && (
                 <p>{`반복 대상은 마지막 최대 ${loop.backprop_passes}회만 역전파합니다. 순전파만 수행하는 호출은 체크포인트와 어텐션 캐시에서 제외합니다.`}</p>

@@ -533,8 +533,6 @@ class AnimaModel(BaseModel):
                 scale=1000. / self.noise_scheduler.config.num_train_timesteps,
             )
         folding = getattr(self, "token_folding", None)
-        reduced = (folding.for_prediction(self.trainable_model.transformer, latent_model_input)
-                   if folding is not None else nullcontext())
         timestep = (timestep / self.noise_scheduler.config.num_train_timesteps).to(self.device_torch, self.torch_dtype)
         prompt_embeds = self._condition_prompt_embeds(text_embeddings, dtype=self.torch_dtype)
         # Cosmos resizes an all-zero mask back to latent size. Avoid the 256x temporary.
@@ -549,14 +547,20 @@ class AnimaModel(BaseModel):
 
         # Install loop slots first. The reducer resolves each individual visit
         # on that live list and restores the dispatcher before the slots unwind.
-        with scope, reduced:
-            noise_pred = self.model(
-                hidden_states=latent_model_input,
-                timestep=timestep,
-                encoder_hidden_states=prompt_embeds,
-                padding_mask=padding_mask,
-                return_dict=False,
-            )[0]
+        with scope as selected:
+            supervision = kwargs.get("loop_supervision") if selected and selected.auxiliary_passes else None
+            visits = nullcontext()
+            if folding is not None or supervision is not None:
+                from .token_folding import prediction_scope
+                visits = prediction_scope(self.trainable_model.transformer, latent_model_input, folding, supervision)
+            with visits:
+                noise_pred = self.model(
+                    hidden_states=latent_model_input,
+                    timestep=timestep,
+                    encoder_hidden_states=prompt_embeds,
+                    padding_mask=padding_mask,
+                    return_dict=False,
+                )[0]
 
         return noise_pred.squeeze(2)
 

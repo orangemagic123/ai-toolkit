@@ -5,7 +5,7 @@ import torch
 from torch.utils.checkpoint import checkpoint
 
 from toolkit.util.gradient_checkpointing import checkpoint_indices
-from ..anima.training_loop import _Reuse, loop_slots
+from ..anima.training_loop import _Reuse, loop_slots, planned_visits
 from .tokens import ImageGrids, grid_levels
 
 
@@ -18,6 +18,7 @@ class JointPrediction:
     memory: object = None
     checkpointing: object = None
     accelerated: bool = False
+    supervision: object = None
 
     def _slots(self, blocks, skip):
         # The unconditional MOSS branch can omit layers. A repeated Range must
@@ -44,7 +45,7 @@ class JointPrediction:
                            self.reduction, pack=pack)
         levels = grid_levels(len(blocks)) if self.reduction else (0,) * len(blocks)
         target = [levels[i] for i in positions]
-        visits = [b.visit_indices(i) if isinstance(b, _Reuse) else (i,) for i, b in enumerate(slots)]
+        visits = planned_visits(slots, self.supervision)
         enabled = (torch.is_grad_enabled() and model.gradient_checkpointing
                    and not (self.reduction and self.reduction.direct))
         pct = getattr(self.checkpointing, "percent", 100) if enabled else 0
@@ -59,6 +60,7 @@ class JointPrediction:
         state = (x,)
         for i, block in enumerate(slots):
             state = grids.move(state, target[i])
+            observe = self.supervision.observer(i, state[1:]) if self.supervision is not None else None
             indices = iter(visits[i])
             check = positions[i] in checked
 
@@ -83,15 +85,24 @@ class JointPrediction:
                     hidden, *skips = grids.move(current, level)
                     return (call(fn, hidden, level), *skips)
 
-                state = block.run(state, invoke, outer_pairs=min(target[j] for j in visits[i]))
+                state = block.run(
+                    state, invoke, outer_pairs=min(target[j] for j in visits[i]),
+                    align_input=lambda current: grids.move(current, target[block.opt.first_block]),
+                    observe=observe,
+                )
             else:
                 def run(fn, hidden):
                     return call(fn, hidden, target[next(indices)])
 
-                hidden = block.run(state[0], run) if isinstance(block, _Reuse) else run(block, state[0])
+                hidden = (block.run(state[0], run, observe=observe) if isinstance(block, _Reuse)
+                          else run(block, state[0]))
                 state = (hidden, *state[1:])
+            if self.supervision is not None:
+                self.supervision.advance(i, grids.move, target[i], lambda x: call(block, x, target[i]))
         if ordinal != sum(map(len, visits)):
             raise RuntimeError("Unexpected joint transformer loop visit count")
+        if self.supervision is not None:
+            self.supervision.states = [grids.move(s, 0) for s in self.supervision.states]
         return grids.move(state, 0)[0]
 
 

@@ -1,5 +1,7 @@
 # Anima Loop의 통과 횟수와 역전파 범위
 
+입력을 다시 섞거나 마지막 K회 안에서 중간 손실을 계산하려면 [Input Injection과 Deep Supervision 안내](./loop-input-supervision-ko.md)를 참고한다. 아래 호출 수 예시는 두 옵션을 끈 기존 설정 기준이다.
+
 [Anima Loop와 RS 4종](./anima-loop-rs-ko.md)에 두 가지 학습 옵션을 추가했다. 두 옵션 모두 기본값은 꺼짐이다. 기존 YAML은 수정할 필요가 없다. 어댑터 파일의 키, 저장 형식, 손실 계산과 샘플 생성 설정은 그대로 유지한다.
 
 | 옵션 | 학습 중 동작 | 끈 경우 |

@@ -36,6 +36,8 @@ TopKLoRA 파일에는 아키텍처와 현재 K를 기록한다. 재개할 때는
 
 ## 루프, Fold와 Route
 
+[Input Injection과 Deep Supervision 안내](./loop-input-supervision-ko.md)에서 두 옵션의 적용 위치, 중간 손실 비중, 추가 호출 수와 Vast.ai 설치 방법을 확인할 수 있다. 두 옵션은 기존 예제에서 기본적으로 꺼져 있다.
+
 기존 `train.anima_loop`와 `train.anima_optimizations`를 공유한다. 구간을 직접 지정할 때 1000이 고노이즈다. Simple 진행률은 참조 스케줄로 Timestep을 계산하므로 실제 모델의 샘플러와 진행률이 다를 수 있다. 예제는 학습 Timestep 820~1000에서 50% 확률로 Range 반복을 적용한다.
 
 - **Layer**는 블록별로 반복하고 **Range**는 지정한 범위를 반복한다. 양 끝 블록을 포함한다. Krea 2 예제는 10~17번, MOSS 예제는 15~26번이다.

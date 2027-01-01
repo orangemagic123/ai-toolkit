@@ -159,7 +159,8 @@ for (const arch of jointVariants) {
     p.network = topk.topkTargetChange(p.network, value);
     for (const mode of ['fold', 'route']) {
       Object.assign(p.train.anima_loop, { mode: 'range', first_block: 0, last_block: depth - 1,
-        passes: 3, random_depth: true, min_passes: 1, backprop_passes: 1, apply_to_samples: true });
+        passes: 3, random_depth: true, min_passes: 1, backprop_passes: 1, apply_to_samples: true,
+        input_injection: true, deep_supervision: true, deep_supervision_weight: .18 });
       const fields = () => elements(accel());
       fields().find(n => n.props.name === 'fold_mode').props.onChange({ target: { value: mode } });
       const toggle = () => fields().find(n => n.props.name === 'rs_all').props.onClick();
@@ -169,6 +170,14 @@ for (const arch of jointVariants) {
       const has = text => fields().some(n => String(n.props.children).includes(text));
       assert.ok(has(depth + ' → ' + depth + '~' + depth * 3));
       assert.ok(has(moss ? '1/16 토큰 27~81회' : '1/16 토큰 18~54회'));
+      assert.ok(elements(loop()).some(n => n.props?.name === 'input_injection' && n.props.checked));
+      assert.ok(elements(loop()).some(n => n.props?.name === 'deep_supervision' && n.props.checked));
+      assert.ok(elements(loop()).some(n => String(n.props?.children).includes('K가 1이면')));
+      Object.assign(p.train.anima_loop, { last_block: 17, first_block: 10, backprop_passes: 2 });
+      assert.ok(has(moss ? '42 → 42~82회' : '28 → 28~54회'));
+      assert.ok(has(moss ? '1/16 토큰 27~58회' : '1/16 토큰 18~38회'));
+      assert.ok(has('중간 예측 최대 1개'));
+      Object.assign(p.train.anima_loop, { last_block: depth - 1, first_block: 0 });
       assert.ok(elements(target()).some(n => n.props.children === 'Joint Attention · K + V'));
       elements(target()).find(n => n.type === 'select' && n.props.value === p.network.topk_lora.target)
         .props.onChange({ currentTarget: { value: 'cross_kv' } });
@@ -299,6 +308,25 @@ assert.equal(loopField('random_depth').checked, false);
 assert.equal(loopField('truncated_backprop').checked, false);
 assert.equal(loopField('min_passes'), undefined);
 assert.equal(loopField('backprop_passes'), undefined);
+assert.equal(loopField('input_injection').checked, false);
+assert.equal(loopField('deep_supervision').checked, false);
+assert.equal(loopField('input_injection_strength'), undefined);
+assert.equal(loopField('deep_supervision_weight'), undefined);
+loopSwitch('input_injection', true);
+loopSwitch('deep_supervision', true);
+assert.equal(loopField('input_injection_strength').value, 10);
+assert.equal(loopField('deep_supervision_weight').value, 20);
+loopNumber('input_injection_strength', 12.5);
+loopNumber('deep_supervision_weight', 25);
+assert.equal(rsProc.train.anima_loop.input_injection_strength, .125);
+assert.equal(rsProc.train.anima_loop.deep_supervision_weight, .25);
+assert.ok(rsText('28 → 46회'));
+assert.ok(elements(loopForm()).some(n => String(n.props?.children).includes('최종 75%')));
+assert.equal(animaLoop.animaLoopError(rsProc), null);
+assert.deepEqual(clone(migrateJobConfig(YAML.parse(YAML.stringify(savedJob))).config.process[0].train.anima_loop),
+  clone(rsProc.train.anima_loop));
+loopSwitch('deep_supervision', false);
+loopSwitch('input_injection', false);
 loopNumber('passes', 4);
 loopSwitch('random_depth', true);
 loopSwitch('truncated_backprop', true);
@@ -309,6 +337,12 @@ assert.ok(rsText('28 → 28~52회') && rsText('마지막 최대 2회'));
 assert.ok(elements(loopForm()).some(n => String(n.props?.children).includes('Layer는 블록마다')));
 const profile = animaLoop.loopProfile(rsProc.train.anima_loop);
 assert.equal(profile.meanExtra, 12);
+const supervisedProfile = animaLoop.loopProfile({ ...rsProc.train.anima_loop, deep_supervision: true });
+assert.equal(supervisedProfile.maxExits, 1);
+assert.equal(supervisedProfile.meanExtra, 19.5);
+assert.equal(supervisedProfile.total(28), '28~62');
+assert.equal(supervisedProfile.total(40), '40~86');
+assert.deepEqual(clone(supervisedProfile.breakdown(28)).map(x => x.blocks), [28, 46, 54, 62]);
 assert.equal(profile.repeatShare, .75);
 assert.deepEqual(clone(profile.breakdown(28)), [
   { passes: 1, forwardOnly: 0, backward: 1, blocks: 28 },
@@ -326,6 +360,8 @@ const savedDepth = clone(rsProc.train.anima_loop);
 for (const invalid of [
   { random_depth: 1 }, { min_passes: 0 }, { min_passes: 5 }, { min_passes: 2.1 },
   { backprop_passes: -1 }, { backprop_passes: 5 }, { backprop_passes: 1.1 }, { backprop_passes: true },
+  { input_injection: 1 }, { input_injection_strength: -.01 }, { input_injection_strength: 1.01 },
+  { deep_supervision: 'true' }, { deep_supervision_weight: 1 }, { deep_supervision_weight: NaN },
 ]) {
   rsProc.train.anima_loop = { ...savedDepth, ...invalid };
   assert.ok(animaLoop.animaLoopError(rsProc), JSON.stringify(invalid));
@@ -343,9 +379,13 @@ assert.equal(loopField('min_passes').value, 2);
 assert.equal(foldOption('fold').disabled, false);
 assert.equal(foldOption('route').disabled, false);
 assert.equal(acceleration.animaOptimizationError(rsProc), null);
+loopSwitch('input_injection', true);
+loopSwitch('deep_supervision', true);
 elements(loopForm()).find(n => n.type === 'button' && n.props.children === 'C 혼합 · 50%').props.onClick();
 assert.equal(rsProc.train.anima_loop.probability, .5);
 assert.equal(rsProc.train.anima_loop.random_depth, false);
+assert.equal(rsProc.train.anima_loop.input_injection, false);
+assert.equal(rsProc.train.anima_loop.deep_supervision, false);
 assert.equal(rsProc.train.anima_loop.backprop_passes, 0);
 assert.deepEqual(rsProc.train.anima_optimizations, noLoop.train.anima_optimizations);
 Object.assign(rsProc.train.anima_loop, { mode: 'range', first_block: 0, last_block: 3, passes: 4 });
@@ -495,6 +535,10 @@ for (const network of [
       assert.equal(acceleration.animaOptimizationError(rsProc), null);
       assert.ok(rsText('RS 4/4 선택') && rsText('마지막 최대 2회'));
       assert.ok(rsText(mode === 'layer' ? '1/16 토큰 18~42회' : '전체 토큰 4~10회'));
+      Object.assign(rsProc.train.anima_loop, { input_injection: true, deep_supervision: true });
+      assert.equal(animaLoop.animaLoopError(rsProc), null);
+      assert.equal(acceleration.animaOptimizationError(rsProc), null);
+      assert.ok(rsText('RS 4/4 선택') && rsText('중간 예측 최대 1개'));
       const reload = migrateJobConfig(YAML.parse(YAML.stringify(savedJob))).config.process[0];
       assert.deepEqual(clone(reload.train.anima_loop), clone(rsProc.train.anima_loop));
       assert.equal(reload.train.anima_optimizations.fold_mode, value);

@@ -556,6 +556,7 @@ class SDTrainer(BaseSDTrainProcess):
             **kwargs
     ):
         loss_target = self.train_config.loss_target
+        supervision = kwargs.get("loop_supervision")
         is_reg = any(batch.get_is_reg_list())
         additional_loss = 0.0
 
@@ -578,11 +579,18 @@ class SDTrainer(BaseSDTrainProcess):
         if self.train_config.match_noise_norm:
             # match the norm of the noise
             noise_norm = torch.linalg.vector_norm(noise, ord=2, dim=(1, 2, 3), keepdim=True)
-            noise_pred_norm = torch.linalg.vector_norm(noise_pred, ord=2, dim=(1, 2, 3), keepdim=True)
-            noise_pred = noise_pred * (noise_norm / noise_pred_norm)
+            def match_norm(value):
+                norm = torch.linalg.vector_norm(value, ord=2, dim=(1, 2, 3), keepdim=True)
+                return value * (noise_norm / norm)
+
+            noise_pred = match_norm(noise_pred)
+            if supervision is not None:
+                supervision.transform(match_norm)
 
         if self.train_config.pred_scaler != 1.0:
             noise_pred = noise_pred * self.train_config.pred_scaler
+            if supervision is not None:
+                supervision.transform(lambda value: value * self.train_config.pred_scaler)
 
         target = None
         dopsd_normal_target = None
@@ -877,6 +885,8 @@ class SDTrainer(BaseSDTrainProcess):
 
         if self.train_config.train_turbo:
             pred, target = self.process_output_for_turbo(pred, noisy_latents, timesteps, noise, batch)
+            if supervision is not None and not self.train_config.t0_loss_target:
+                supervision.transform(lambda p: self.process_output_for_turbo(p, noisy_latents, timesteps, noise, batch)[0])
 
         ignore_snr = False
 
@@ -887,7 +897,6 @@ class SDTrainer(BaseSDTrainProcess):
                 raise ValueError("Batch sigmas is None. This should not happen")
 
             # src https://github.com/huggingface/diffusers/blob/324d18fba23f6c9d7475b0ff7c777685f7128d40/examples/t2i_adapter/train_t2i_adapter_sdxl.py#L1190
-            denoised_latents = noise_pred * (-batch.sigmas) + noisy_latents
             weighing = batch.sigmas ** -2.0
             if loss_target == 'source':
                 # denoise the latent and compare to the latent in the batch
@@ -908,8 +917,13 @@ class SDTrainer(BaseSDTrainProcess):
                     raise ValueError(f"Unknown prediction type {self.sd.noise_scheduler.config.prediction_type}")
 
             # mse loss without reduction
-            loss_per_element = (weighing.float() * (denoised_latents.float() - target.float()) ** 2)
-            loss = loss_per_element
+            def source_loss(value):
+                denoised_latents = value * (-batch.sigmas) + noisy_latents
+                return weighing.float() * (denoised_latents.float() - target.float()) ** 2
+
+            loss = source_loss(noise_pred)
+            if supervision is not None:
+                loss = supervision.mix(loss, source_loss)
         else:
             local_loss_scale = 1.0
             if self.train_config.t0_loss_target or self.train_config.do_fft_loss:
@@ -933,6 +947,8 @@ class SDTrainer(BaseSDTrainProcess):
                     # replace the loss targets and pred
                     target = batch.latents.detach()
                     pred = t0
+                    if supervision is not None and not self.sd.x0_pred:
+                        supervision.transform(lambda p: noisy_latents - tv * p)
                     # handle velocity equiv loss if set. This scales t0 loss to match velocity of flowmatchhing loss
                     if self.train_config.t0_velocity_equiv_weight:
                         velocity_equiv_weight = (1.0 / torch.clamp(tv, min=0.1) ** 2)
@@ -949,27 +965,32 @@ class SDTrainer(BaseSDTrainProcess):
                     fft_loss = fft_loss.mean()
                     self.additional_logs['loss/fft'] = fft_loss.item()
                     additional_loss += fft_loss
-            if self.train_config.loss_type == "pseudo_huber":
-                diff = pred.float() - target.float()
-                c=0.01
-                loss =(torch.sqrt(diff.pow(2) + c ** 2) - c)
-            elif self.train_config.loss_type == "mae":
-                loss = torch.nn.functional.l1_loss(pred.float(), target.float(), reduction="none")
-            elif self.train_config.loss_type == "wavelet":
-                loss = wavelet_loss(pred, batch.latents, noise)
-                if torch.is_tensor(mask_multiplier) and mask_multiplier.shape[-2:] != (1, 1):
-                    # Each Haar coefficient uses a 2x2 patch. Exclude the whole patch
-                    # when any of its latent cells is masked, across all four bands.
-                    mask_multiplier = -F.max_pool2d(-mask_multiplier[:, :1], 2, ceil_mode=True)
-            elif self.train_config.loss_type == "band":
-                # per-sample frequency-weighted MSE: bands the noise has buried at this t drop out
-                loss = band_loss(pred, target, batch.latents, noise, timesteps, self.sd.is_flow_matching, self.sd.noise_scheduler)
-            elif self.train_config.loss_type == "stepped":
-                loss = stepped_loss(pred, batch.latents, noise, noisy_latents, timesteps, self.sd.noise_scheduler)
-                # the way this loss works, it is low, increase it to match predictable LR effects
-                loss = loss * 10.0
-            else:
-                loss = torch.nn.functional.mse_loss(pred.float(), target.float(), reduction="none")
+            def element_loss(value):
+                if self.train_config.loss_type == "pseudo_huber":
+                    diff = value.float() - target.float()
+                    c = 0.01
+                    return torch.sqrt(diff.pow(2) + c ** 2) - c
+                if self.train_config.loss_type == "mae":
+                    return F.l1_loss(value.float(), target.float(), reduction="none")
+                if self.train_config.loss_type == "wavelet":
+                    return wavelet_loss(value, batch.latents, noise)
+                if self.train_config.loss_type == "band":
+                    return band_loss(value, target, batch.latents, noise, timesteps,
+                                     self.sd.is_flow_matching, self.sd.noise_scheduler)
+                if self.train_config.loss_type == "stepped":
+                    return 10.0 * stepped_loss(value, batch.latents, noise, noisy_latents, timesteps,
+                                               self.sd.noise_scheduler)
+                return F.mse_loss(value.float(), target.float(), reduction="none")
+
+            # Share the primary target, then weight and mask the mixture once.
+            # Additional regularizers and teacher predictions stay final-only.
+            loss = element_loss(pred)
+            if supervision is not None:
+                loss = supervision.mix(loss, element_loss)
+            if (self.train_config.loss_type == "wavelet" and torch.is_tensor(mask_multiplier)
+                    and mask_multiplier.shape[-2:] != (1, 1)):
+                # A Haar coefficient uses all four cells of a 2x2 patch.
+                mask_multiplier = -F.max_pool2d(-mask_multiplier[:, :1], 2, ceil_mode=True)
             
             loss = loss * local_loss_scale
             
@@ -2278,6 +2299,9 @@ class SDTrainer(BaseSDTrainProcess):
                     )
                 else:
                     with self.timer('predict_unet'):
+                        loop = getattr(self.sd, "training_loop", None)
+                        supervision = loop.new_supervision() if hasattr(loop, "new_supervision") else None
+                        loop_args = {"loop_supervision": supervision} if supervision is not None else {}
                         noise_pred = self.predict_noise(
                             noisy_latents=noisy_latents.to(self.device_torch, dtype=dtype),
                             timesteps=timesteps,
@@ -2285,6 +2309,7 @@ class SDTrainer(BaseSDTrainProcess):
                             unconditional_embeds=unconditional_embeds,
                             batch=batch,
                             is_primary_pred=True,
+                            **loop_args,
                             **pred_kwargs
                         )
                     self.after_unet_predict()
@@ -2306,7 +2331,9 @@ class SDTrainer(BaseSDTrainProcess):
                             batch=batch,
                             mask_multiplier=mask_multiplier,
                             prior_pred=prior_to_calculate_loss,
+                            **loop_args,
                         )
+                        del loop_args, supervision
                     
                     if self.train_config.diff_output_preservation or self.train_config.blank_prompt_preservation:
                         with torch.no_grad():

@@ -67,10 +67,11 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
   const error = animaLoopError(proc);
   const [lo, hi] = loopTimesteps(cfg);
   const custom = cfg.window === 'timestep';
-  const profile = loopProfile(cfg);
+  const profile = loopProfile(cfg, depth);
   const inactive = profile.extra === 0;
   const truncated = cfg.backprop_passes !== 0;
-  const paths = !error && (cfg.random_depth || truncated) ? profile.breakdown(depth) : [];
+  const injecting = cfg.input_injection && cfg.input_injection_strength > 0;
+  const paths = !error && (cfg.random_depth || truncated || profile.maxExits > 0) ? profile.breakdown(depth) : [];
   const amount = loopShare(proc, lo, hi, cfg.probability);
   const stepFrom = stepIndex(cfg.start_percent, cfg.ref_steps);
   const stepTo = stepIndex(cfg.end_percent, cfg.ref_steps);
@@ -82,6 +83,8 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
     cfg.passes === 2 &&
     !cfg.random_depth &&
     !truncated &&
+    !cfg.input_injection &&
+    !cfg.deep_supervision &&
     cfg.strength === 1 &&
     cfg.start_percent === 0 &&
     cfg.end_percent === 0.4 &&
@@ -90,7 +93,7 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
   const toggle = (enabled: boolean) => update({ enabled });
   const preset = (p: number) =>
     onChange({ ...defaultAnimaLoop, enabled: true, probability: p, apply_to_samples: cfg.apply_to_samples });
-  const percent = Math.round(cfg.probability * 1000000) / 10000;
+  const percent = (n: number) => Math.round(n * 1000000) / 10000;
 
   return (
     <Card title={`${trainingLabel(proc.model.arch)} Loop Training · 루프 학습`} toggled={cfg.enabled === true} onToggle={toggle}>
@@ -103,7 +106,7 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
                 type="button"
                 key={p}
                 aria-pressed={selected}
-                title="고정 2회 통과와 전체 역전파 설정으로 돌아갑니다."
+                title="고정 2회와 전체 역전파로 돌아가며 입력 재주입과 중간 손실을 끕니다."
                 onClick={() => preset(p)}
                 className={`rounded-md border px-3 py-1.5 text-xs font-semibold ${
                   selected
@@ -119,7 +122,11 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
             <span className="text-xs text-gray-400">직접 설정</span>
           )}
         </div>
-        <p className="text-xs text-gray-400">같은 가중치를 반복 사용하고 최종 예측으로 손실을 계산합니다.</p>
+        <p className="text-xs text-gray-400">
+          {profile.maxExits > 0
+            ? '반복 대상은 중간 예측과 최종 예측을 같은 학습 목표로 평가합니다.'
+            : '같은 가중치를 반복 사용하고 최종 예측으로 손실을 계산합니다.'}
+        </p>
       </div>
       <div className="grid grid-cols-1 gap-x-6 gap-y-4 break-keep pb-2 pt-1 md:grid-cols-2 xl:grid-cols-4">
         <div className="min-w-0 space-y-3">
@@ -178,7 +185,7 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
           </div>
           <Numeric
             label="학습 적용 확률 (%)"
-            value={percent}
+            value={percent(cfg.probability)}
             set={n => update({ probability: n / 100 })}
             min={0}
             max={100}
@@ -406,6 +413,10 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
               </div>
               {cfg.backprop_passes === cfg.passes ? (
                 <p className="text-xs text-amber-300">현재 횟수에서는 항상 전부 역전파합니다.</p>
+              ) : injecting ? (
+                <p className="text-xs leading-5 text-blue-200">
+                  앞쪽 반복의 역전파는 끊지만, 다시 섞은 입력을 통해 이전 블록에 기울기가 전달될 수 있습니다.
+                </p>
               ) : cfg.mode === 'layer' && cfg.first_block < cfg.last_block ? (
                 <p className="text-xs leading-5 text-amber-300">
                   Layer는 블록마다 기울기를 끊습니다. 앞 블록까지 함께 학습하려면 구간 전체를 반복하는 Range를 권장합니다.
@@ -451,6 +462,87 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
             </ul>
           </div>
         )}
+      </div>
+      <div className="grid grid-cols-1 gap-5 border-t border-gray-800 pt-3 text-sm text-gray-200 md:grid-cols-2">
+        <div className="min-w-0 space-y-2">
+          <label className="flex cursor-pointer items-center gap-2">
+            <input
+              type="checkbox"
+              name="input_injection"
+              className="accent-blue-500"
+              checked={cfg.input_injection}
+              onChange={e => update({ input_injection: e.target.checked })}
+            />
+            Input Injection · 입력 재주입
+          </label>
+          {cfg.input_injection && (
+            <>
+              <div className="grid items-end gap-3 sm:grid-cols-[9rem_1fr]">
+                <Numeric
+                  name="input_injection_strength"
+                  label="처음 입력 비율 (%)"
+                  value={percent(cfg.input_injection_strength)}
+                  set={n => update({ input_injection_strength: n / 100 })}
+                  min={0}
+                  max={100}
+                  step={0.1}
+                />
+                <p className="text-xs leading-5 text-gray-400">
+                  두 번째 통과부터 {cfg.mode === 'layer' ? '각 블록의 처음 입력' : '구간 시작 블록의 처음 입력'}을
+                  이전 결과에 섞습니다. 샘플에 루프를 적용하면 같은 비율을 씁니다.
+                </p>
+              </div>
+              {cfg.input_injection_strength === 1 && (
+                <p className="text-xs text-amber-300">100%에서는 매번 처음 입력으로 다시 시작합니다.</p>
+              )}
+              {!injecting && <p className="text-xs text-amber-300">0%에서는 입력을 다시 섞지 않습니다.</p>}
+            </>
+          )}
+        </div>
+        <div className="min-w-0 space-y-2">
+          <label className="flex cursor-pointer items-center gap-2">
+            <input
+              type="checkbox"
+              name="deep_supervision"
+              className="accent-blue-500"
+              checked={cfg.deep_supervision}
+              onChange={e => update({ deep_supervision: e.target.checked })}
+            />
+            Deep Supervision · 중간 손실
+          </label>
+          {cfg.deep_supervision && (
+            <>
+              <div className="grid items-end gap-3 sm:grid-cols-[9rem_1fr]">
+                <Numeric
+                  name="deep_supervision_weight"
+                  label="중간 손실 총 비중 (%)"
+                  value={percent(cfg.deep_supervision_weight)}
+                  set={n => update({ deep_supervision_weight: n / 100 })}
+                  min={0}
+                  max={100}
+                  step={0.1}
+                />
+                <p className="text-xs leading-5 text-gray-400">
+                  {cfg.mode === 'layer' ? '끝 블록의 중간 통과' : '구간의 중간 통과'} 중 역전파하는 결과만 균등하게 반영합니다.
+                  중간 예측이 없으면 최종 손실만 사용합니다.
+                </p>
+              </div>
+              {!error && (profile.maxExits > 0 ? (
+                <p className="text-xs leading-5 text-blue-200" aria-live="polite">
+                  {`최종 ${percent(1 - cfg.deep_supervision_weight)}% · 중간 합계 ${percent(cfg.deep_supervision_weight)}% · 중간 예측 최대 ${profile.maxExits}개`}
+                  <br />
+                  {`뒤쪽 블록을 최대 ${profile.maxTailCalls}회 더 호출하고 출력층을 다시 계산합니다. 위 호출 수에 포함되며 학습 시간과 VRAM 사용량이 늘 수 있습니다.`}
+                </p>
+              ) : (
+                <p className="text-xs text-amber-300" role="status">
+                  {cfg.backprop_passes === 1
+                    ? 'K가 1이면 최종 통과만 역전파합니다. 중간 손실을 쓰려면 K를 2 이상으로 늘리거나 역전파 제한을 끄세요.'
+                    : '중간 손실은 비중이 0%보다 크고 2회 이상 통과할 때 적용됩니다.'}
+                </p>
+              ))}
+            </>
+          )}
+        </div>
       </div>
     </Card>
   );

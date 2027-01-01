@@ -1,4 +1,4 @@
-"""Optional Anima block reuse. The training objective and exported weights stay unchanged."""
+"""Shared loop policy and per-prediction block reuse for image transformers."""
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import wraps
@@ -31,6 +31,10 @@ class LoopSettings:
     random_depth: bool = False
     min_passes: int = 1
     backprop_passes: int = 0
+    input_injection: bool = False
+    input_injection_strength: float = 0.1
+    deep_supervision: bool = False
+    deep_supervision_weight: float = 0.2
 
     @classmethod
     def parse(cls, raw, *, max_blocks=40):
@@ -42,7 +46,8 @@ class LoopSettings:
             opt = cls(**raw)
         except TypeError as exc:
             raise ValueError(f"Invalid train.anima_loop setting: {exc}") from exc
-        if any(type(v) is not bool for v in (opt.enabled, opt.apply_to_samples, opt.random_depth)):
+        if any(type(v) is not bool for v in (opt.enabled, opt.apply_to_samples, opt.random_depth,
+                                             opt.input_injection, opt.deep_supervision)):
             raise ValueError("train.anima_loop switches must be booleans")
         if not opt.enabled:
             return opt
@@ -55,11 +60,14 @@ class LoopSettings:
             value = getattr(opt, key)
             if type(value) is not int or not lo <= value <= hi:
                 raise ValueError(f"train.anima_loop.{key} must be an integer in [{lo}, {hi}]")
-        for key in ("strength", "probability", "start_percent", "end_percent", "shift"):
+        for key in ("strength", "probability", "start_percent", "end_percent", "shift",
+                    "input_injection_strength", "deep_supervision_weight"):
             value = getattr(opt, key)
             lo, hi = (0.01, 100.) if key == "shift" else (0., 1.)
             if type(value) not in (int, float) or not math.isfinite(value) or not lo <= value <= hi:
                 raise ValueError(f"train.anima_loop.{key} must be in [{lo}, {hi}]")
+        if opt.deep_supervision_weight == 1:
+            raise ValueError("train.anima_loop.deep_supervision_weight must leave weight for the final prediction (< 1)")
         if opt.first_block > opt.last_block:
             raise ValueError("train.anima_loop: first_block exceeds last_block")
         if opt.random_depth and opt.min_passes > opt.passes:
@@ -104,6 +112,17 @@ class LoopSettings:
         """Number of whole passes preceding the differentiable suffix."""
         return max(0, self.passes - self.backprop_passes) if self.backprop_passes else 0
 
+    @property
+    def inject(self):
+        return self.input_injection and self.input_injection_strength > 0 and self.effective
+
+    @property
+    def auxiliary_passes(self):
+        # Never turn a deliberately truncated pass back into a training graph.
+        if not self.effective or not self.deep_supervision or not self.deep_supervision_weight:
+            return 0
+        return self.passes - self.forward_only_passes - 1
+
     def check_depth(self, n):
         if self.enabled and self.last_block >= n:
             raise ValueError(f"train.anima_loop: last_block {self.last_block} outside loaded model (0..{n - 1})")
@@ -126,10 +145,16 @@ def _cut_state(value, outer_pairs):
                  for i, t in enumerate(value))
 
 
+@dataclass
+class _RangeInput:
+    """A live, prediction-local connection from the start of the repeated range."""
+    value: torch.Tensor | None = None
+
+
 class _Reuse(nn.Module):
     """Bind the original blocks and mask to this forward, including checkpoint replay."""
 
-    def __init__(self, blocks, opt, mask, *, slot=None, prefix_only=False):
+    def __init__(self, blocks, opt, mask, *, slot=None, prefix_only=False, anchor=None):
         super().__init__()
         # Preserve references, not copies. No new weights enter the optimizer.
         self.blocks = tuple(blocks)
@@ -137,6 +162,8 @@ class _Reuse(nn.Module):
         self.mask = mask
         self.slot = slot
         self.prefix_only = prefix_only
+        self.anchor = anchor
+        self.supervised_passes = 0
         self.training = self.blocks[-1].training
 
     @property
@@ -149,7 +176,7 @@ class _Reuse(nn.Module):
     def forward_only_visits(self):
         """Local visit ordinals that must bypass checkpoints and replay."""
         if self.prefix_only:
-            return range(1)
+            return range(int(bool(self.opt.forward_only_passes) and self.mask is None))
         skip = self.opt.forward_only_passes
         # In a mixed batch the normal pass is also the output for inactive
         # rows, so preserve its graph even when cutting the active recurrence.
@@ -176,11 +203,14 @@ class _Reuse(nn.Module):
 
         return self.run(args[0], invoke)
 
-    def run(self, hidden_states, invoke, *, outer_pairs=0):
+    def run(self, hidden_states, invoke, *, outer_pairs=0, align_input=None, observe=None):
         """Keep interpolation and row selection identical for every execution policy."""
         opt = self.opt
         last = self.blocks[-1]
         skip = opt.forward_only_passes
+        if self.anchor is not None and self.slot == opt.first_block:
+            # Capture outside the checkpoint and before any no-grad prefix.
+            self.anchor.value = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
         with forward_only_pass() if skip and self.mask is None else nullcontext():
             first_output = invoke(last, hidden_states)
         if self.prefix_only:
@@ -189,19 +219,32 @@ class _Reuse(nn.Module):
             base = first_output.detach() if skip else first_output
             with forward_only_pass() if skip else nullcontext():
                 z = torch.lerp(hidden_states, base, 1. / opt.passes)
-                for _ in range(1, skip):
+            for index in range(1, opt.passes):
+                if observe is not None and index > skip:
+                    observe(z if opt.strength == 1 else torch.lerp(base, z, opt.strength))
+                with forward_only_pass() if index < skip else nullcontext():
+                    if opt.inject:
+                        z = torch.lerp(z, hidden_states, opt.input_injection_strength)
                     z = torch.lerp(z, invoke(last, z), 1. / opt.passes)
-            for _ in range(max(1, skip), opt.passes):
-                z = torch.lerp(z, invoke(last, z), 1. / opt.passes)
             result = z if opt.strength == 1 else torch.lerp(base, z, opt.strength)
         else:
             # Standard Anima passes the same conditioning to each Cosmos block.
             result = first_output
             for index in range(1, opt.passes):
+                if observe is not None and index > skip:
+                    observe(result)
                 if index == skip:
                     result = _cut_state(result, outer_pairs)
                 with forward_only_pass() if index < skip else nullcontext():
                     z = result
+                    if self.anchor is not None:
+                        # Restore the same grid before mixing. The restoration
+                        # stack belongs to the current pass, not to the anchor.
+                        if align_input is not None:
+                            z = align_input(z)
+                        hidden = z[0] if isinstance(z, tuple) else z
+                        hidden = torch.lerp(hidden, self.anchor.value, opt.input_injection_strength)
+                        z = (hidden, *z[1:]) if isinstance(z, tuple) else hidden
                     for block in self.blocks:
                         z = invoke(block, z)
                     result = z if opt.strength == 1 else _pairwise(
@@ -222,10 +265,12 @@ def _split_checkpoint(checkpoint, depth):
         if not isinstance(fn, _Reuse):
             return checkpoint(fn, *args, **kwargs)
         inner = checkpoint.for_slot(fn.slot, depth) if hasattr(checkpoint, "for_slot") else checkpoint
-        if inner is None or fn.prefix_only:
+        if inner is None or (fn.prefix_only and fn.forward_only_visits):
             return fn(*args, **kwargs)
         return fn.run_checkpointed(args, kwargs, lambda _, b, a, kw: inner(b, *a, **kw))
 
+    if hasattr(checkpoint, "for_slot"):
+        call.for_slot = checkpoint.for_slot
     return call
 
 
@@ -239,11 +284,28 @@ def loop_slots(blocks, opt, mask):
     # Range normally runs the first pass in the original slots. When every
     # example is active, also run its earlier slots without recording a graph.
     all_slots = opt.mode == "layer" or (truncate and mask is None)
+    anchor = _RangeInput() if opt.mode == "range" and opt.inject else None
     slots = range(opt.first_block, opt.last_block + 1) if all_slots else (opt.last_block,)
+    if anchor is not None and not all_slots and opt.first_block != opt.last_block:
+        slots = (opt.first_block, opt.last_block)
     for idx in slots:
         prefix = opt.mode == "range" and idx < opt.last_block
         refs = originals if opt.mode == "range" and not prefix else (originals[idx - opt.first_block],)
-        yield idx, _Reuse(refs, opt, mask, slot=idx, prefix_only=prefix)
+        yield idx, _Reuse(refs, opt, mask, slot=idx, prefix_only=prefix, anchor=anchor)
+
+
+def planned_visits(slots, supervision=None):
+    """Include all shared decoder calls in the same per-prediction RS budget."""
+    visits = [b.visit_indices(i) if isinstance(b, _Reuse) else (i,) for i, b in enumerate(slots)]
+    if supervision is not None:
+        for i, block in enumerate(slots):
+            if isinstance(block, _Reuse) and i == block.opt.last_block:
+                supervision.bind(block.opt, block.mask)
+                block.supervised_passes = supervision.count
+                for j in range(i + 1, len(slots)):
+                    visits[j] = (j,) * (1 + supervision.count)
+                break
+    return tuple(visits)
 
 
 @contextmanager
@@ -252,7 +314,8 @@ def reuse_blocks(transformer, opt, mask=None):
     slots = dict(loop_slots(blocks, opt, mask))
     originals = {i: blocks[i] for i in slots}
     checkpoint = getattr(transformer, "_gradient_checkpointing_func", None)
-    split = opt.forward_only_passes and callable(checkpoint) and not hasattr(checkpoint, "begin_reduced")
+    split = ((opt.forward_only_passes or (opt.inject and opt.mode == "range"))
+             and callable(checkpoint) and not hasattr(checkpoint, "begin_reduced"))
     own = "_gradient_checkpointing_func" in vars(transformer)
     try:
         # Keep the very same list for ai-toolkit's per-resolution checkpoint selector.
@@ -281,7 +344,23 @@ class AnimaTrainingLoop:
         self.depth_rng = random.Random(seed ^ 0x414E494D41)
         self.depth_rows = {}
         self.truncated_rows = 0
+        self.supervised_batches = self.auxiliary_exits = 0
         self.seen = self.eligible = self.looped = 0
+
+    def new_supervision(self):
+        if self.opt.auxiliary_passes and torch.is_grad_enabled():
+            from .deep_supervision import LoopSupervision
+            return LoopSupervision(self._record_supervision)
+        return None
+
+    def _record_supervision(self, count):
+        # Count only actual loss mixtures, not previews or eligible depth draws.
+        self.supervised_batches += 1
+        self.auxiliary_exits += count
+        if self.supervised_batches == 1:
+            weight = self.opt.deep_supervision_weight
+            print(f"[{self.label} Loop] Deep Supervision active: exits={count} "
+                  f"final={1 - weight:g} auxiliary_total={weight:g}", flush=True)
 
     def report(self):
         opt = self.opt
@@ -292,7 +371,11 @@ class AnimaTrainingLoop:
                 f"{opt.last_block} passes={depths} probability={opt.probability:g}"
                 + (f" depth_rows=[{counts}]" if opt.random_depth else "")
                 + (f" backprop_passes={opt.backprop_passes} truncated_rows={self.truncated_rows}"
-                   if opt.backprop_passes else ""))
+                   if opt.backprop_passes else "")
+                + (f" injection={opt.input_injection_strength:g}" if opt.inject else "")
+                + (f" supervision={opt.deep_supervision_weight:g} max_aux={opt.auxiliary_passes}"
+                   f" supervised_batches={self.supervised_batches} auxiliary_exits={self.auxiliary_exits}"
+                   if opt.deep_supervision else ""))
 
     def select(self, timestep, rows, scale=1., preview=False):
         """Draw once per prediction, independently of the block execution policy."""
@@ -344,7 +427,7 @@ class AnimaTrainingLoop:
             yield
             return
         with reuse_blocks(transformer, opt, mask):
-            yield
+            yield opt
 
     def sample(self, pipeline, **kwargs):
         """Optional deterministic training previews. Never consume the training RNG."""
