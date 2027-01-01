@@ -89,7 +89,8 @@ def topk_cost(blocks, layers, opt):
     for block in blocks:
         selected = costs.keys() & set(block.modules())
         remaining.difference_update(selected)
-        kv = {block.attn2.to_k, block.attn2.to_v}
+        # Joint attention already includes text and references in the sequence.
+        kv = {block.attn2.to_k, block.attn2.to_v} if hasattr(block, "attn2") else set()
         text = max(text, sum(costs[m] for m in selected & kv))
         image = max(image, sum(costs[m] for m in selected - kv))
         cast_per_block = max(cast_per_block, sum(casts[m] for m in selected))
@@ -107,12 +108,17 @@ def lokr_cost(blocks, layers):
     largest = gradients = 0
     for adapter in layers:
         layer = adapter.org_module[0]
-        weight = layer.weight
-        largest = max(largest, weight.numel())
+        if getattr(layer, "is_ostris_quantized", False):
+            # Looking up .weight would dequantize the whole matrix for sizing.
+            rows, elements, itemsize = layer.out_features, layer.out_features * layer.in_features, 4
+        else:
+            weight = layer.weight
+            rows, elements, itemsize = weight.shape[0], weight.numel(), weight.element_size()
+        largest = max(largest, elements)
         gradients += sum(p.numel() * p.element_size() for p in adapter.parameters() if p.requires_grad)
-        saved = 12 * weight.shape[0]  # FP32 row statistics and gains
+        saved = 12 * rows  # FP32 row statistics and gains
         if getattr(adapter, "_anima_rs_dora", None) is None:
-            saved += (4 + weight.element_size()) * weight.numel()
+            saved += (4 + itemsize) * elements
         if not adapter.use_w1:
             saved += 4 * adapter.lokr_w1_a.shape[0] * adapter.lokr_w1_b.shape[1]
         if not adapter.use_w2:
@@ -150,7 +156,7 @@ def factorized_cost(blocks, layers):
     for block in blocks:
         selected = costs.keys() & set(block.modules())
         remaining.difference_update(selected)
-        kv = {block.attn2.to_k, block.attn2.to_v}
+        kv = {block.attn2.to_k, block.attn2.to_v} if hasattr(block, "attn2") else set()
         image = max(image, sum(costs[m] for m in selected - kv))
         text = max(text, sum(costs[m] for m in selected & kv))
         per_block = max(per_block, sum(casts[m] for m in selected))

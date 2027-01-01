@@ -3,16 +3,22 @@ import torch
 
 
 class AnimaConditionWriter:
+    label = "Anima"
+
     def __init__(self, model):
         self.model = model
         self.pending = {}
         self.blank = None
         self.limit = model.anima_options.cache_batch_size
-        # Cropping is only valid when both tokenizers pad on the right.
         if (model.model_config.low_vram or model.model_config.layer_offloading or
-                model.pipeline.tokenizer.padding_side != "right" or model.t5_tokenizer.padding_side != "right"):
+                not self.supports_batch(model)):
             self.limit = 1
-        model.print_and_status_update(f"[Anima] Conditioning precompute batch size={self.limit}")
+        model.print_and_status_update(f"[{self.label}] Conditioning precompute batch size={self.limit}")
+
+    @staticmethod
+    def supports_batch(model):
+        # Cropping is only valid when both tokenizers pad on the right.
+        return model.pipeline.tokenizer.padding_side == "right" and model.t5_tokenizer.padding_side == "right"
 
     def add(self, targets):
         for path, caption in targets:
@@ -38,7 +44,7 @@ class AnimaConditionWriter:
                 if len(paths) == 1:
                     raise
                 self.limit = max(1, len(paths) // 2)
-                self.model.print_and_status_update(f"[Anima] Retrying text cache with batch size={self.limit}")
+                self.model.print_and_status_update(f"[{self.label}] Retrying text cache with batch size={self.limit}")
                 continue
             for path in paths:
                 del self.pending[path]

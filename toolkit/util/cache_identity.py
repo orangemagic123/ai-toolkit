@@ -107,7 +107,14 @@ def encoder_cache_identity(sd, kind):
         "components": {name: _component_identity(getattr(sd, name, None)) for name in components},
         "padding_side": getattr(sd, "te_padding_side", None) if kind == "text" else None,
     }
-    if kind == "text" and getattr(sd, "cache_conditioning", False):
+    if kind == "text" and getattr(sd, "cache_conditioning", False) and hasattr(sd, "joint_label"):
+        identity["joint_encoder_v1"] = {
+            "dtype": str(sd.torch_dtype),
+            "edit": sd.is_edit,
+            "max_length": sd.max_text_length,
+            "cache_batch_size": sd.anima_options.cache_batch_size,
+        }
+    elif kind == "text" and getattr(sd, "cache_conditioning", False):
         identity["anima_conditioning_v1"] = {
             "adapter": _component_identity(sd.trainable_model.text_conditioner),
             "dtype": str(sd.torch_dtype),

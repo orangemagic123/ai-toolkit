@@ -142,7 +142,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
         self.model_config = ModelConfig(**model_config)
         validate_topk_training(self.network_config, self.model_config, self.train_config)
         from toolkit.anima_options import AnimaOptions
-        self.anima_options = AnimaOptions.parse(self.train_config.anima_optimizations)
+        self.anima_options = AnimaOptions.parse(self.train_config.anima_optimizations,
+                                                arch=self.model_config.arch)
         self.anima_options.configure(self.model_config, self.train_config, self.network_config,
                                      arch=model_config.get("arch"))
 
@@ -2062,8 +2063,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
             if not isinstance(self.train_config.anima_loop, dict):
                 raise ValueError("train.anima_loop must be a mapping")
             if self.train_config.anima_loop.get("enabled", False) is not False:
-                if self.model_config.arch != "anima":
-                    raise ValueError("train.anima_loop is only supported by Anima")
+                if self.model_config.arch not in ("anima", "krea2", "moss_image"):
+                    raise ValueError("train.anima_loop requires Anima, Krea 2 or MOSS-Image")
                 self.sd.configure_training_loop(self.train_config.anima_loop)
 
         self.hook_after_sd_init_before_load()
@@ -2618,7 +2619,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
         anima_memory = None
         token_folding = None
-        if self.anima_options.enabled:
+        if self.anima_options.enabled or (self.model_config.arch in ("krea2", "moss_image")
+                                          and self.sd.training_loop is not None):
             anima_memory = self.sd.install_training_optimizations(
                 self.train_config, self.network, checkpointing=self.resolution_checkpointing
             )
@@ -2641,7 +2643,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
                 if self.anima_options.enabled and self.device_torch.type == "cuda":
                     from torch.utils._triton import has_triton
                     if not has_triton():
-                        raise RuntimeError("Triton unavailable for Anima CUDA compilation")
+                        raise RuntimeError(f"Triton unavailable for {self.model_config.arch} CUDA compilation")
                 inner_unet_check = unwrap_model(self.sd.unet)
                 is_unet_offloaded = any(
                     hasattr(module, '_memory_manager') for module in inner_unet_check.modules()
@@ -2706,9 +2708,14 @@ class BaseSDTrainProcess(BaseTrainProcess):
                     mark_anima = (self.anima_options.enabled and self.anima_options.dynamic_sequence
                                   and compile_dynamic and getattr(getattr(inner_unet, "transformer", None),
                                                                   "_anima_accelerated", False))
+                    mark_joint = (self.anima_options.enabled and self.anima_options.dynamic_sequence
+                                  and compile_dynamic and getattr(inner_unet, "_joint_accelerated", False))
                     if mark_anima:
                         from extensions_built_in.diffusion_models.anima.optimizations import mark_sequence
                         print_acc("[Anima] Compiling Cosmos blocks with dynamic image token length")
+                    elif mark_joint:
+                        from extensions_built_in.diffusion_models.joint_training.optimizations import mark_joint_sequence as mark_sequence
+                        print_acc(f"[{self.sd.joint_label}] Compiling blocks with dynamic sequence length")
 
                     for attr_name in BLOCK_LIST_ATTRS:
                         # attr_name may be a dotted path for models that nest their
@@ -2733,7 +2740,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
                                 continue
 
                             compiled_refs.append((block_list, i, block))
-                            sequence_only = mark_anima and attr_name == "transformer.transformer_blocks"
+                            sequence_only = ((mark_anima and attr_name == "transformer.transformer_blocks") or
+                                             (mark_joint and attr_name in ("blocks", "layers")))
                             block_list[i] = torch.compile(
                                 block,
                                 mode=compile_mode,

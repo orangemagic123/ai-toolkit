@@ -29,23 +29,24 @@ class SelectiveReplay:
     """Compile the checkpoint *inside* the graph. Never apply dispatch modes
     around an already compiled block, which would force costly graph breaks.
     """
-    def __init__(self, log):
+    def __init__(self, log, *, mark=mark_sequence, checkpointed=_checkpointed):
         self.log = log
+        self.mark = mark
         self.disabled = False
         self.active = False
-        self.compiled = torch.compile(_checkpointed, fullgraph=True, dynamic=None)
+        self.compiled = torch.compile(checkpointed, fullgraph=True, dynamic=None)
 
     def __call__(self, fn, args):
         block = getattr(fn, "_orig_mod", None)
         if self.disabled:
             return None
         if (block is None or fn._forward_hooks or fn._backward_hooks
-                or any(hook is not mark_sequence for hook in fn._forward_pre_hooks.values())):
+                or any(hook is not self.mark for hook in fn._forward_pre_hooks.values())):
             self.disabled = True
             self.log("[Anima RS] Nonstandard block wrapper, keeping normal checkpoint replay")
             return None
         # The normal wrapper marks only the image sequence as dynamic.
-        mark_sequence(fn, args)
+        self.mark(fn, args)
         try:
             result = self.compiled(block, *args)
         except (torch._dynamo.exc.Unsupported, torch._dynamo.exc.BackendCompilerFailed) as exc:

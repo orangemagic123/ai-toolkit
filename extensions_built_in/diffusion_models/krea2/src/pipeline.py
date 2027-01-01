@@ -153,6 +153,7 @@ def predict_velocity(
     ref_latents: Optional[List[List[torch.Tensor]]] = None,  # per-sample (C, h, w) refs
     isolate_refs: bool = False,
     ref_kv_cache: Optional[dict] = None,
+    joint_prediction=None,
 ) -> torch.Tensor:
     """Run the MMDiT on the packed [text | image | refs] sequence.
 
@@ -219,6 +220,8 @@ def predict_velocity(
         ref_kv_cache=(ref_kv_cache["kv"], ref_kv_cache["mask"])
         if reuse_ref_kv
         else None,
+        **({"joint_prediction": joint_prediction, "joint_grid": (h // patch, w // patch)}
+           if joint_prediction is not None else {}),
     )
 
     if capture is not None:
@@ -360,6 +363,12 @@ class Krea2Pipeline:
         num_steps = len(ts) - 1
         for i, (tcurr, tprev) in enumerate(zip(ts[:-1], ts[1:])):
             t = torch.full((latents.shape[0],), tcurr, dtype=dtype, device=device)
+            loop_kwargs = {}
+            if getattr(model, "training_loop", None) is not None:
+                from ...joint_training.execution import preview_options
+                loop_kwargs = preview_options(model, torch.as_tensor(tcurr, dtype=torch.float32), scale=1000.)
+            # Each recurrent visit has different reference features, even
+            # within one step. Keep the ordinary cache only for normal steps.
             v_cond = predict_velocity(
                 transformer,
                 latents.to(dtype),
@@ -368,7 +377,8 @@ class Krea2Pipeline:
                 cond_mask,
                 ref_latents=ref_latents,
                 isolate_refs=isolate,
-                ref_kv_cache=ref_cache,
+                ref_kv_cache=None if loop_kwargs else ref_cache,
+                **loop_kwargs,
             )
             if do_cfg:
                 v_uncond = predict_velocity(
@@ -379,7 +389,8 @@ class Krea2Pipeline:
                     uncond_mask,
                     ref_latents=ref_latents,
                     isolate_refs=isolate,
-                    ref_kv_cache=ref_cache,
+                    ref_kv_cache=None if loop_kwargs else ref_cache,
+                    **loop_kwargs,
                 )
                 v = v_cond + guidance_scale * (v_cond - v_uncond)
             else:

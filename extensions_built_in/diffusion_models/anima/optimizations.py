@@ -27,7 +27,7 @@ def _backend_context(backend):
     return nullcontext()
 
 
-def choose_backend(requested, device, dtype, head_dim, log):
+def choose_backend(requested, device, dtype, head_dim, log, *, group_size=1):
     """Probe both self/cross backward once, never change other models' SDPA policy."""
     if requested == "native" or device.type != "cuda" or dtype not in (torch.bfloat16, torch.float16):
         return "native"
@@ -42,9 +42,10 @@ def choose_backend(requested, device, dtype, head_dim, log):
         try:
             with torch.enable_grad(), _backend_context(name):
                 for kv_len in (256, 512):
-                    q, k, v = [torch.zeros(1, length, 2, head_dim, device=device, dtype=dtype,
-                                           requires_grad=True).transpose(1, 2) for length in (256, kv_len, kv_len)]
-                    y = F.scaled_dot_product_attention(q, k, v)
+                    q, k, v = [torch.zeros(1, length, heads, head_dim, device=device, dtype=dtype,
+                                           requires_grad=True).transpose(1, 2) for length, heads in
+                               ((256, 2 * group_size), (kv_len, 2), (kv_len, 2))]
+                    y = F.scaled_dot_product_attention(q, k, v, enable_gqa=group_size > 1)
                     torch.autograd.grad(y, (q, k, v), torch.ones_like(y))
             return name
         except torch.cuda.OutOfMemoryError:
@@ -87,16 +88,18 @@ class PackedProjection:
     def __init__(self, layers, adapters):
         self.layers = layers
         self.adapters = adapters
+        self.sizes = tuple(l.out_features for l in layers)
         self.signature = None
         self.weight = None
         self.refresh()
 
     @classmethod
-    def create(cls, layers):
+    def create(cls, layers, *, gqa=False):
         adapters = tuple(_projection_adapter(layer) for layer in layers)
         if any(adapter is False for adapter in adapters):
             return None
-        if len({(l.weight.shape, l.weight.dtype, l.weight.device) for l in layers}) != 1:
+        if len({(l.in_features if gqa else l.weight.shape, l.weight.dtype, l.weight.device)
+                for l in layers}) != 1:
             return None
         return cls(layers, adapters)
 
@@ -108,7 +111,7 @@ class PackedProjection:
             self.signature = key
 
     def __call__(self, x):
-        outputs = F.linear(x, self.weight).chunk(len(self.layers), dim=-1)
+        outputs = F.linear(x, self.weight).split(self.sizes, dim=-1)
         result = []
         for output, adapter in zip(outputs, self.adapters):
             if adapter is not None:

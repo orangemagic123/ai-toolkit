@@ -212,6 +212,10 @@ class SwiGLU(torch.nn.Module):
         self.down = torch.nn.Linear(mlpdim, features, bias=bias)
 
     def forward(self, x: Tensor) -> Tensor:
+        ops = getattr(self, "_joint_ops", None)
+        if ops is not None and ops.compact and ops.active():
+            gate, hidden = self.gate(x), self.up(x)
+            return self.down(ops.gate(hidden, gate, False))
         return self.down(F.silu(self.gate(x)) * self.up(x))
 
 
@@ -239,6 +243,25 @@ class Attention(torch.nn.Module):
         kv_capture: list | None = None,
         kv_cache: tuple[Tensor, Tensor] | None = None,
     ) -> Tensor:
+        ops = getattr(self, "_joint_ops", None)
+        if ops is not None and ops.active() and kv_capture is None and kv_cache is None:
+            if ops.pack is None:
+                q, k, v = self.wq(qkv), self.wk(qkv), self.wv(qkv)
+            else:
+                q, k, v = ops.pack(qkv)
+            gate = self.gate(qkv)
+            v = v.unflatten(-1, (self.kvheads, -1)).transpose(1, 2)
+            if ops.can_normalize(q, k, freqs, torch.float32):
+                q, k = ops.normalize(q, k, self.qknorm.qnorm.scale, self.qknorm.knorm.scale, freqs)
+            else:
+                q = q.unflatten(-1, (self.heads, -1)).transpose(1, 2)
+                k = k.unflatten(-1, (self.kvheads, -1)).transpose(1, 2)
+                q, k, v = self.qknorm(q, k, v)
+                if freqs is not None:
+                    q, k = ropeapply(q, k, freqs)
+            out = ops.attend(q, k, v, mask, gqa=self.gqa)
+            return self.wo(out.transpose(1, 2).flatten(2) * F.sigmoid(gate))
+
         q, k, v, gate = self.wq(qkv), self.wk(qkv), self.wv(qkv), self.gate(qkv)
 
         q, k, v = (
@@ -507,6 +530,8 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
         isolate_refs: bool = False,
         ref_kv_capture: list | None = None,
         ref_kv_cache: tuple[list, Tensor] | None = None,
+        joint_prediction=None,
+        joint_grid=None,
     ) -> Tensor:
         img = self.first(img)
         t = self.tmlp(temb(t, self.config.tdim, device=img.device, dtype=img.dtype))
@@ -522,7 +547,8 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
 
         # Pad combined sequence to a multiple of 256 to stabilize compiled kernel shapes.
         fulllen = combined.shape[1]
-        _padlen = (-fulllen) % 256
+        accelerated = joint_prediction is not None and joint_prediction.accelerated
+        _padlen = 0 if accelerated else (-fulllen) % 256
         if _padlen > 0:
             combined = F.pad(combined, (0, 0, 0, _padlen))
             mask = F.pad(mask, (0, _padlen), value=False)
@@ -546,9 +572,17 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
             blockvec = (tvec, self.tproj(t0), txtlen + imglen - reflen)
 
         padmask = mask  # (B, L) key-padding mask, incl. the 256-alignment pad
-        mask = _mask(mask)
+        compact_refs = (accelerated and getattr(self, "_joint_flash", False) and reflen > 0 and isolate_refs)
+        if compact_refs:
+            mask = padmask[:, None, None, :]
+        elif accelerated and not (reflen > 0 and isolate_refs):
+            # Padded queries are never keys and are discarded before the loss.
+            # A broadcast key mask avoids materializing a square attention mask.
+            mask = None if bool(padmask.all()) else padmask[:, None, None, :]
+        else:
+            mask = _mask(mask)
 
-        if reflen > 0 and isolate_refs:
+        if reflen > 0 and isolate_refs and not compact_refs:
             # Asymmetric attention (OminiControl2-style "feature reuse"): ref
             # queries attend only to ref keys, while text + noisy queries still
             # see everything. Combined with the t=0 modulation above, ref hidden
@@ -584,26 +618,34 @@ class SingleStreamDiT(nn.Module, OstrisModelMixin):
 
         freqs = self.posemb(pos)
 
-        for block, blockkv in zip(self.blocks, blockcaches):
-            if self.gradient_checkpointing and torch.is_grad_enabled():
-                combined = checkpoint(
-                    block,
-                    combined,
-                    blockvec,
-                    freqs,
-                    mask,
-                    use_reentrant=False,
-                )
-            else:
-                combined = block(
-                    combined,
-                    blockvec,
-                    freqs,
-                    mask,
-                    ref_span=ref_span,
-                    kv_capture=ref_kv_capture,
-                    kv_cache=blockkv,
-                )
+        if joint_prediction is not None:
+            if ref_kv_capture is not None or ref_kv_cache is not None:
+                raise ValueError("Krea 2 loop calls require live references")
+            combined = joint_prediction.run(
+                self, self.blocks, combined, freqs, blockvec, mask, joint_grid, image_start=txtlen,
+                isolate_split=txtlen + imglen - reflen if compact_refs else None,
+            )
+        else:
+            for block, blockkv in zip(self.blocks, blockcaches):
+                if self.gradient_checkpointing and torch.is_grad_enabled():
+                    combined = checkpoint(
+                        block,
+                        combined,
+                        blockvec,
+                        freqs,
+                        mask,
+                        use_reentrant=False,
+                    )
+                else:
+                    combined = block(
+                        combined,
+                        blockvec,
+                        freqs,
+                        mask,
+                        ref_span=ref_span,
+                        kv_capture=ref_kv_capture,
+                        kv_cache=blockkv,
+                    )
 
         final = self.last(combined, t)
         output = final[:, txtlen : txtlen + imglen - reflen, :]

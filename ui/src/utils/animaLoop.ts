@@ -21,7 +21,23 @@ export const defaultAnimaLoop: Required<AnimaLoopConfig> = {
   apply_to_samples: false,
 };
 
-export const animaDepth = (arch?: string) => (arch === 'anima' ? 28 : arch === 'anima:2.9b' ? 40 : 0);
+export function jointFamily(arch?: string) {
+  if (arch && ['krea2', 'krea2:turbo', 'krea2:o_edit', 'krea2:o_edit_turbo'].includes(arch)) return 'krea2';
+  if (arch && ['moss_image', 'moss_image:base', 'moss_image:edit', 'moss_image:base_edit'].includes(arch))
+    return 'moss_image';
+  return null;
+}
+
+export const trainingLabel = (arch?: string) =>
+  jointFamily(arch) === 'krea2' ? 'Krea 2' : jointFamily(arch) === 'moss_image' ? 'MOSS-Image' : 'Anima';
+
+export const animaDepth = (arch?: string) => {
+  const family = jointFamily(arch);
+  if (family) return family === 'krea2' ? 28 : 42;
+  return arch === 'anima' ? 28 : arch === 'anima:2.9b' ? 40 : 0;
+};
+
+export const supportsReduction = (arch?: string) => arch === 'anima' || !!jointFamily(arch);
 export const extraLoopCalls = (cfg: AnimaLoopConfig) =>
   cfg.enabled && cfg.strength > 0 && cfg.probability > 0 ? (cfg.last_block - cfg.first_block + 1) * (cfg.passes - 1) : 0;
 
@@ -97,7 +113,7 @@ export function animaLoopError(proc?: ProcessConfig): string | null {
   const cfg = { ...defaultAnimaLoop, ...raw };
   const model = proc?.model;
   const depth = animaDepth(model?.arch);
-  if (!depth) return '루프 학습은 Anima 모델에서 사용할 수 있습니다.';
+  if (!depth) return '루프 학습은 Anima, Krea 2, MOSS-Image에서 사용할 수 있습니다.';
   if (Object.keys(raw).some(k => !Object.prototype.hasOwnProperty.call(defaultAnimaLoop, k))) {
     return '지원하지 않는 루프 설정 항목이 있습니다. Advanced 설정을 확인하세요.';
   }

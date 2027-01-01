@@ -45,6 +45,7 @@ from toolkit.samplers.custom_flowmatch_sampler import (
     CustomFlowMatchEulerDiscreteScheduler,
 )
 
+from ..joint_training.model import JointTrainingMixin
 from .src.checkpoints import (
     COMFY_REPO,
     QWEN35_9B_REPO,
@@ -132,7 +133,9 @@ def _drop_repeats(images):
     return kept
 
 
-class MossImageModel(BaseModel):
+class MossImageModel(JointTrainingMixin, BaseModel):
+    joint_label = "MOSS-Image"
+    joint_depth = 42
     arch = "moss_image"
 
     def __init__(
@@ -499,6 +502,7 @@ class MossImageModel(BaseModel):
             mask,
             ref_latents=ref_latents,
             isolate_refs=self.kv_cache,
+            **self.joint_prediction_options(timestep, batch_size),
         )
 
     def _chat(self, content: str) -> str:
@@ -633,6 +637,11 @@ class MossImageModel(BaseModel):
     # Saved as q/k/v, fused back on load.
     _QKV_SPLIT_ROWS = ("lora_B.weight", "lora_up.weight")
     _QKV_SHARED = ("lora_A.weight", "lora_down.weight", "alpha")
+
+    def convert_topk_weights_before_save(self, state_dict):
+        # The private TopK format records a single shared gate and possibly
+        # only V/KV output rows. Splitting those into three LoRAs is lossy.
+        return super().convert_lora_weights_before_save(state_dict)
 
     def convert_lora_weights_before_save(self, state_dict):
         state_dict = super().convert_lora_weights_before_save(state_dict)

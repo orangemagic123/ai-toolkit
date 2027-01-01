@@ -711,7 +711,9 @@ class ToolkitNetworkMixin:
             save_dict = new_save_dict
         
         if self.base_model_ref is not None:
-            save_dict = self.base_model_ref().convert_lora_weights_before_save(save_dict)
+            model = self.base_model_ref()
+            convert = getattr(model, "convert_topk_weights_before_save", None) if topk else None
+            save_dict = (convert or model.convert_lora_weights_before_save)(save_dict)
         return pack_adapter(self, save_dict) if topk else save_dict
 
     def save_weights(

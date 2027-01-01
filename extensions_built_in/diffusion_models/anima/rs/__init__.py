@@ -73,7 +73,7 @@ def _unsupported(transformer, network, train, device):
     return None
 
 
-def _replay(model, network, options, log):
+def _replay(model, network, options, log, **kwargs):
     if not options.rs_replay:
         return None
     if (not getattr(model, "compile", False) or not getattr(model, "block_compile", False)
@@ -84,7 +84,7 @@ def _replay(model, network, options, log):
         return None
     try:
         from .replay import SelectiveReplay
-        return SelectiveReplay(log)
+        return SelectiveReplay(log, **kwargs)
     except (ImportError, RuntimeError, AttributeError, TypeError) as exc:
         log(f"[Anima RS] Self-attention cache unavailable: {str(exc)[:160]}")
         return None

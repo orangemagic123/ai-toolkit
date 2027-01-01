@@ -1,5 +1,5 @@
 import type { NetworkConfig, ProcessConfig, TopKLoRAConfig } from '@/types';
-import { animaDepth } from '@/utils/animaLoop';
+import { animaDepth, jointFamily } from '@/utils/animaLoop';
 
 export const defaultTopK: TopKLoRAConfig = {
   target: 'cross_v',
@@ -20,6 +20,18 @@ export const topkTargets = {
   attn_mlp: 'Attention + MLP',
   all_linear: '모든 학습 대상 Linear',
 };
+
+export function targetsFor(arch?: string) {
+  if (!jointFamily(arch)) return topkTargets;
+  return {
+    ...topkTargets,
+    cross_v: 'Joint Attention · V',
+    cross_kv: 'Joint Attention · K + V',
+    cross_attention: 'Joint Attention · Q + K + V',
+    attention: 'Joint Attention 전체',
+    attn_mlp: 'Joint Attention + MLP',
+  };
+}
 
 export function resolveTopK(net?: NetworkConfig): TopKLoRAConfig | null {
   if (!net || (net.type !== 'topklora' && net.topk_lora == null)) return null;
@@ -60,7 +72,7 @@ export function topkError(proc?: ProcessConfig): string | null {
   if (raw != null && (typeof raw !== 'object' || Array.isArray(raw))) return 'topk_lora는 객체로 입력하세요.';
   const cfg = resolveTopK(net);
   if (!cfg) return null;
-  if (!animaDepth(proc?.model?.arch)) return 'TopKLoRA는 Anima와 Anima-2.9B에서 사용할 수 있습니다.';
+  if (!animaDepth(proc?.model?.arch)) return 'TopKLoRA는 Anima, Anima-2.9B, Krea 2, MOSS-Image에서 사용할 수 있습니다.';
   if (net.type !== 'topklora' && net.type !== 'lokr')
     return 'Target Type에서 TopKLoRA 단독 또는 LoKr 혼합을 선택하세요.';
   if (
@@ -103,9 +115,13 @@ export function topkError(proc?: ProcessConfig): string | null {
   if (!valid(cfg.temperature, 0.001, 100)) return 'STE 온도는 0.001~100 사이로 입력하세요.';
   const excluded = net.network_kwargs?.exclude_layer_groups ?? [];
   if (!Array.isArray(excluded)) return 'exclude_layer_groups에는 레이어 그룹 목록을 입력하세요.';
-  const noAttn = excluded.includes('self_attn') && excluded.includes('cross_attn');
+  const joint = !!jointFamily(proc?.model?.arch);
+  if (joint && net.type === 'lokr' && (net.transformer_only ?? true) &&
+      (cfg.target === 'attn_mlp' || (cfg.target === 'attention' && excluded.includes('mlp'))))
+    return 'Transformer Only에서 LoKr가 적용될 레이어가 남지 않습니다. TopKLoRA 대상을 줄이거나 단독 모드를 선택하세요.';
+  const noAttn = excluded.includes('self_attn') && (joint || excluded.includes('cross_attn'));
   if (
-    (cfg.target.startsWith('cross_') && excluded.includes('cross_attn')) ||
+    (cfg.target.startsWith('cross_') && excluded.includes(joint ? 'self_attn' : 'cross_attn')) ||
     (cfg.target === 'attention' && noAttn) ||
     (cfg.target === 'attn_mlp' && noAttn && excluded.includes('mlp'))
   )

@@ -11,7 +11,7 @@ from diffusers import UNet2DConditionModel, PixArtTransformer2DModel, AuraFlowTr
 from optimum.quanto import QTensor
 from transformers import CLIPTextModel
 from toolkit.models.lokr import LokrModule
-from toolkit.topk_lora import topk_features
+from toolkit.topk_lora import TOPK_ARCHES, topk_features
 from toolkit.util.anima_forward import anima_training_forward
 from toolkit.util.layer_filter import LayerFilter
 
@@ -81,6 +81,7 @@ class LoRAModule(ToolkitModuleMixin, ExtractableModuleMixin, torch.nn.Module):
             use_bias: bool = False,
             is_ara: bool = False,
             nora_mode: NoraMode = "off",
+            frozen_prefix: int = 0,
             **kwargs
     ):
         self.can_merge_in = True
@@ -101,7 +102,7 @@ class LoRAModule(ToolkitModuleMixin, ExtractableModuleMixin, torch.nn.Module):
             out_dim = org_module.out_channels
         else:
             in_dim = org_module.in_features
-            out_dim = org_module.out_features
+            out_dim = org_module.out_features - frozen_prefix
 
         # if limit_rank:
         #   self.lora_dim = min(lora_dim, in_dim, out_dim)
@@ -190,6 +191,8 @@ class LoRAModule(ToolkitModuleMixin, ExtractableModuleMixin, torch.nn.Module):
             lora_input = x.to(self.lora_down.weight.dtype)
             lora_output = self._call_forward(lora_input)
 
+        if not torch.is_tensor(lora_output):  # module dropout
+            return org_forwarded
         multiplier = self.network_ref().torch_multiplier.to(
             device=lora_output.device,
             dtype=lora_output.dtype,
@@ -218,6 +221,15 @@ class TopKLoRAModule(LoRAModule):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.can_merge_in = False
+        self.frozen_prefix = kwargs.get("frozen_prefix", 0)
+
+    def _call_forward(self, x):
+        out = super()._call_forward(x)
+        if self.frozen_prefix and torch.is_tensor(out):
+            # MOSS uses one projection. A V (or KV) adapter owns only the
+            # selected rows, with no unused Q parameters or optimizer states.
+            out = torch.nn.functional.pad(out, (self.frozen_prefix, 0))
+        return out
 
     def _lora_down_forward(self, x):
         network = self.network_ref()
@@ -479,8 +491,9 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
                 raise ValueError("TopKLoRA requires type topklora or a matching LoKr network")
             if train_text_encoder or not train_unet or full_train_in_out or is_lorm or is_ara:
                 raise ValueError("TopKLoRA targets diffusion model linear layers only")
-            if not is_transformer or getattr(base_model, "arch", "anima") != "anima":
-                raise ValueError("TopKLoRA requires an Anima transformer")
+            self.topk_arch = getattr(base_model, "arch", "anima")
+            if not is_transformer or self.topk_arch not in TOPK_ARCHES:
+                raise ValueError("TopKLoRA requires an Anima, Krea 2 or MOSS-Image transformer")
             if self.use_dora and self.network_type.lower() != "lokr":
                 raise ValueError("DoRA is only applied to the LoKr branch of hybrid TopKLoRA")
             self.topk_k = self.topk_lora.k_start if self.topk_lora.anneal_fraction else self.topk_lora.k
@@ -490,7 +503,8 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
             ignore_if_contains = []
         self.ignore_if_contains = ignore_if_contains
         layer_filter = LayerFilter(
-            exclude_layer_groups, ignore_if_contains, base_model, sd3=is_v3, lumina2=is_lumina2
+            exclude_layer_groups, ignore_if_contains, base_model, sd3=is_v3, lumina2=is_lumina2,
+            arch=getattr(self, "topk_arch", None),
         )
         # full_if_contains: any layer (even linear/conv) whose name matches becomes a full weight
         # module instead of a normal lora module
@@ -668,7 +682,11 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
                                 # match against clean_name (dotted) so block names can be
                                 # dotted paths (e.g. "model.language_model.layers"); lora_name
                                 # has dots replaced with "$$"/"_" and wouldn't match.
-                                if not any([block_name in clean_name for block_name in transformer_block_names]):
+                                if (self.topk_lora is not None and self.topk_arch in ("krea2", "moss_image")):
+                                    # "blocks" also appears inside txtfusion.refiner_blocks.
+                                    if not any(f".{block_name}." in f".{clean_name}." for block_name in transformer_block_names):
+                                        skip = True
+                                elif not any([block_name in clean_name for block_name in transformer_block_names]):
                                     skip = True
                             else:
                                 if self.is_pixart:
@@ -735,8 +753,11 @@ class LoRASpecialNetwork(ToolkitNetworkMixin, LoRANetwork):
                             module_kwargs = {}
                             
                             selected_class = module_class
-                            if self.topk_lora is not None and is_linear and self.topk_lora.selects(clean_name):
+                            if (self.topk_lora is not None and is_linear
+                                    and self.topk_lora.selects(clean_name, self.topk_arch)):
                                 selected_class = TopKLoRAModule
+                                module_kwargs["frozen_prefix"] = self.topk_lora.frozen_prefix(
+                                    clean_name, self.topk_arch, child_module.out_features)
                                 # The full-rank LoKr sentinel must never become a LoRA dimension.
                                 dim = self.topk_lora.rank
                                 alpha = self.topk_lora.resolved_alpha

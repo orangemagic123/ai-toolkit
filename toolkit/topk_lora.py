@@ -1,5 +1,6 @@
-"""Token-wise TopKLoRA for Anima. See Masiak et al., arXiv:2610.32866, Eq. 1 and App. B.
+"""Token-wise TopKLoRA for Anima, Krea 2 and MOSS-Image.
 
+See Masiak et al., arXiv:2610.32866, Eq. 1 and App. B.
 Training and hook inference share the hard routing rule. A single namespace covers the
 entire hybrid adapter, so plain LoRA readers cannot silently apply only its LoKr half.
 """
@@ -15,6 +16,7 @@ _TARGETS = ("cross_v", "cross_kv", "cross_attention", "attention", "attn_mlp", "
 _PREFIX = "aitk_topklora."
 _HEADER = _PREFIX + "manifest"
 _VERSION = 1
+TOPK_ARCHES = ("anima", "krea2", "moss_image")
 
 
 @dataclass(frozen=True)
@@ -72,10 +74,31 @@ class TopKConfig:
             return self.k
         return self.k_start - math.floor((self.k_start - self.k) * max(0, step) / stop + .5)
 
-    def selects(self, name):
+    def selects(self, name, arch="anima"):
         # Match dotted Diffusers paths before the toolkit's PEFT escaping.
         if self.target == "all_linear":
             return True
+        if arch in ("krea2", "moss_image"):
+            # Retain the original YAML target names. Joint DiTs have no
+            # separate cross-attention. Restrict these targets to DiT blocks.
+            key = ".blocks." if arch == "krea2" else ".layers."
+            _, sep, tail = ("." + name).rpartition(key)
+            index, _, projection = tail.partition(".")
+            if not sep or not index.isdigit():
+                return False
+            if arch == "krea2":
+                if self.target == "cross_v":
+                    return projection == "attn.wv"
+                if self.target == "cross_kv":
+                    return projection in ("attn.wk", "attn.wv")
+                if self.target == "cross_attention":
+                    return projection in ("attn.wq", "attn.wk", "attn.wv")
+                return projection.startswith("attn.") or (
+                    self.target == "attn_mlp" and projection.startswith("mlp."))
+            if self.target in ("cross_v", "cross_kv", "cross_attention"):
+                return projection == "proj.qkv"
+            return projection in ("proj.qkv", "proj.o") or (
+                self.target == "attn_mlp" and projection in ("proj.ffn_up_gate", "proj.ffn_down"))
         if ".transformer_blocks." not in name:
             return False
         if self.target == "cross_v":
@@ -86,6 +109,14 @@ class TopKConfig:
             return ".attn2." in name
         return (".attn1." in name or ".attn2." in name
                 or (self.target == "attn_mlp" and ".ff." in name))
+
+    def frozen_prefix(self, name, arch, width):
+        """Unselected rows of MOSS's fused [Q, K, V] projection."""
+        if arch != "moss_image" or not name.endswith(".proj.qkv"):
+            return 0
+        if width % 3:
+            raise ValueError("MOSS-Image QKV must contain three equal-sized projections")
+        return {"cross_v": 2, "cross_kv": 1}.get(self.target, 0) * (width // 3)
 
 
 def from_network_config(network_type, kwargs):
@@ -127,8 +158,18 @@ def topk_features(z, k, opt, *, training):
 def validate_training(net, model, train):
     if getattr(net, "topk_lora", None) is None:
         return
-    if model.arch != "anima":
-        raise ValueError("TopKLoRA is enabled for Anima and Anima-2.9B")
+    if model.arch not in TOPK_ARCHES:
+        raise ValueError("TopKLoRA requires Anima, Krea 2 or MOSS-Image")
+    if model.arch in ("krea2", "moss_image"):
+        target = net.topk_lora.target
+        groups = (getattr(net, "network_kwargs", None) or {}).get("exclude_layer_groups") or ()
+        if "self_attn" in groups and (target.startswith("cross_") or target == "attention"
+                                     or (target == "attn_mlp" and "mlp" in groups)):
+            raise ValueError("Joint Attention exclusions remove all TopKLoRA targets")
+        if (net.type == "lokr" and net.transformer_only and
+                (target == "attn_mlp" or (target == "attention" and "mlp" in groups))):
+            raise ValueError("No LoKr projections left in the DiT blocks. Narrow the TopKLoRA target "
+                             "or use standalone TopKLoRA.")
     if not train.train_unet or train.train_text_encoder:
         raise ValueError("TopKLoRA needs train_unet=true and train_text_encoder=false")
     if train.merge_network_on_save:
@@ -141,6 +182,9 @@ def pack_adapter(network, tensors):
     header = dict(version=_VERSION, config=asdict(opt), k=network.topk_k,
                   type=network.network_type.lower(), use_dora=network.use_dora,
                   tensor_count=len(tensors))
+    arch = getattr(network, "topk_arch", "anima")
+    if arch != "anima":
+        header["arch"] = arch
     raw = json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
     result = {_PREFIX + key: value for key, value in tensors.items()}
     result[_HEADER] = torch.tensor(list(raw), dtype=torch.uint8)
@@ -162,6 +206,7 @@ def unpack_adapter(tensors):
     info = json.loads(manifest_json(tensors))
     if (not isinstance(info, dict) or info.get("version") != _VERSION
             or info.get("type") not in ("topklora", "lokr")
+            or info.get("arch", "anima") not in TOPK_ARCHES
             or type(info.get("use_dora")) is not bool
             or (info["type"] == "topklora" and info["use_dora"])):
         raise ValueError("Unsupported TopKLoRA adapter version or mode")
@@ -190,6 +235,8 @@ def check_adapter(network, info):
         return
     if info is None or current is None:
         raise ValueError("A TopKLoRA checkpoint and matching TopKLoRA network are required together")
+    if info.get("arch", "anima") != getattr(network, "topk_arch", "anima"):
+        raise ValueError("TopKLoRA checkpoint architecture differs from the training model")
     opt = info["config"]
     if (info["type"] != network.network_type.lower() or info["use_dora"] != network.use_dora
             or current.rank != opt.rank or current.target != opt.target

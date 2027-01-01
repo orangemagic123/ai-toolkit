@@ -201,15 +201,16 @@ class InferenceLoRA:
         sd = load_file(self.local_path)
         self.num_keys = len(sd)
         sd, self.topk_info = unpack_adapter(sd)
-        if self.topk_info and getattr(holder, "arch", "anima") != "anima":
-            raise ValueError("This TopKLoRA file requires an Anima model")
+        arch = getattr(holder, "arch", "anima")
+        if self.topk_info and self.topk_info.get("arch", "anima") != arch:
+            raise ValueError("TopKLoRA architecture does not match the inference model")
         convert = getattr(holder, "convert_lora_weights_before_load", None)
         if callable(convert):
             try:
                 sd = convert(sd)
             except Exception as e:
                 if self.topk_info is not None:
-                    raise ValueError("Failed to convert Anima TopKLoRA module names") from e
+                    raise ValueError("Failed to convert TopKLoRA module names") from e
                 self.convert_error = f"{type(e).__name__}: {e}"
         roots = self._roots(holder)
         grouped: Dict[Tuple[int, str], dict] = {}
@@ -257,8 +258,13 @@ class InferenceLoRA:
                 if e.A is not None or e.B is not None:
                     if (e.A is None or e.B is None or e.A.ndim != 2 or e.B.ndim != 2
                             or e.A.shape[0] != opt.rank or e.B.shape[1] != opt.rank
-                            or e.kron is not None or not opt.selects("." + name)):
+                            or e.kron is not None or not opt.selects("." + name, arch)):
                         raise ValueError(f"Invalid TopKLoRA pair at {name}")
+                    prefix = opt.frozen_prefix(name, arch, w_shape[0] if w_shape is not None else module.out_features)
+                    if prefix:
+                        if e.B.shape[0] + prefix != module.out_features:
+                            raise ValueError(f"Invalid TopKLoRA QKV rows at {name}")
+                        e.B = torch.nn.functional.pad(e.B, (0, 0, prefix, 0))
                     e.topk = info
                 elif e.kron is not None:
                     if info["type"] != "lokr" or not e.kron_is_linear:

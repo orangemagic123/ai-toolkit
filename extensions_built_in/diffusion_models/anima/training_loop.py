@@ -33,7 +33,7 @@ class LoopSettings:
     backprop_passes: int = 0
 
     @classmethod
-    def parse(cls, raw):
+    def parse(cls, raw, *, max_blocks=40):
         if raw is None:
             return cls()
         if not isinstance(raw, dict):
@@ -48,7 +48,8 @@ class LoopSettings:
             return opt
         if opt.mode not in ("layer", "range") or opt.window not in ("progress", "timestep"):
             raise ValueError("train.anima_loop: invalid mode or window")
-        for key, lo, hi in (("first_block", 0, 39), ("last_block", 0, 39), ("passes", 1, 8),
+        for key, lo, hi in (("first_block", 0, max_blocks - 1), ("last_block", 0, max_blocks - 1),
+                           ("passes", 1, 8),
                            ("min_passes", 1, 8), ("backprop_passes", 0, 8),
                            ("ref_steps", 1, 1000), ("min_timestep", 1, 1000), ("max_timestep", 1, 1000)):
             value = getattr(opt, key)
@@ -228,9 +229,8 @@ def _split_checkpoint(checkpoint, depth):
     return call
 
 
-@contextmanager
-def reuse_blocks(transformer, opt, mask=None):
-    blocks = transformer.transformer_blocks
+def loop_slots(blocks, opt, mask):
+    """Build per-prediction wrappers without modifying a registered ModuleList."""
     opt.check_depth(len(blocks))
     originals = tuple(blocks[i] for i in range(opt.first_block, opt.last_block + 1))
     if any(isinstance(b, _Reuse) for b in originals):
@@ -240,15 +240,24 @@ def reuse_blocks(transformer, opt, mask=None):
     # example is active, also run its earlier slots without recording a graph.
     all_slots = opt.mode == "layer" or (truncate and mask is None)
     slots = range(opt.first_block, opt.last_block + 1) if all_slots else (opt.last_block,)
+    for idx in slots:
+        prefix = opt.mode == "range" and idx < opt.last_block
+        refs = originals if opt.mode == "range" and not prefix else (originals[idx - opt.first_block],)
+        yield idx, _Reuse(refs, opt, mask, slot=idx, prefix_only=prefix)
+
+
+@contextmanager
+def reuse_blocks(transformer, opt, mask=None):
+    blocks = transformer.transformer_blocks
+    slots = dict(loop_slots(blocks, opt, mask))
+    originals = {i: blocks[i] for i in slots}
     checkpoint = getattr(transformer, "_gradient_checkpointing_func", None)
-    split = truncate and callable(checkpoint) and not hasattr(checkpoint, "begin_reduced")
+    split = opt.forward_only_passes and callable(checkpoint) and not hasattr(checkpoint, "begin_reduced")
     own = "_gradient_checkpointing_func" in vars(transformer)
     try:
         # Keep the very same list for ai-toolkit's per-resolution checkpoint selector.
-        for idx in slots:
-            prefix = opt.mode == "range" and idx < opt.last_block
-            refs = originals if opt.mode == "range" and not prefix else (originals[idx - opt.first_block],)
-            blocks[idx] = _Reuse(refs, opt, mask, slot=idx, prefix_only=prefix)
+        for idx, wrapper in slots.items():
+            blocks[idx] = wrapper
         if split:
             transformer._gradient_checkpointing_func = _split_checkpoint(checkpoint, len(blocks))
         yield
@@ -259,12 +268,13 @@ def reuse_blocks(transformer, opt, mask=None):
             else:
                 del transformer._gradient_checkpointing_func
         for idx in slots:
-            blocks[idx] = originals[idx - opt.first_block]
+            blocks[idx] = originals[idx]
 
 
 class AnimaTrainingLoop:
-    def __init__(self, options, seed=None):
+    def __init__(self, options, seed=None, *, label="Anima"):
         self.opt = options
+        self.label = label
         seed = torch.initial_seed() if seed is None else seed
         self.rng = random.Random(seed)
         # Keep the probability gate, data/noise RNGs and Route stream independent.
@@ -277,26 +287,25 @@ class AnimaTrainingLoop:
         opt = self.opt
         depths = f"{opt.min_passes}..{opt.passes}" if opt.random_depth else str(opt.passes)
         counts = ",".join(f"{p}:{n}" for p, n in sorted(self.depth_rows.items()))
-        return (f"[Anima Loop] training rows={self.seen} in window={self.eligible} "
+        return (f"[{self.label} Loop] training rows={self.seen} in window={self.eligible} "
                 f"looped={self.looped} mode={opt.mode} blocks={opt.first_block}.."
                 f"{opt.last_block} passes={depths} probability={opt.probability:g}"
                 + (f" depth_rows=[{counts}]" if opt.random_depth else "")
                 + (f" backprop_passes={opt.backprop_passes} truncated_rows={self.truncated_rows}"
                    if opt.backprop_passes else ""))
 
-    @contextmanager
-    def scope(self, transformer, timestep, rows, scale=1., preview=False):
+    def select(self, timestep, rows, scale=1., preview=False):
+        """Draw once per prediction, independently of the block execution policy."""
         opt = self.opt
         if (not opt.effective or (preview and not opt.apply_to_samples)
                 or (not preview and (not torch.is_grad_enabled() or opt.probability == 0))):
-            yield
-            return
+            return None, None
         # Compare before the training timestep is divided by 1000 and cast to bf16.
         values = timestep.detach().flatten().to(device="cpu", dtype=torch.float32).tolist()
         if len(values) == 1:
             values *= rows
         if len(values) != rows:
-            raise ValueError("Anima loop requires one timestep per image or one shared timestep")
+            raise ValueError(f"{self.label} loop requires one timestep per image or one shared timestep")
         selected = [opt.contains(t * scale) for t in values]
         count = sum(selected)
         if not preview:
@@ -324,9 +333,16 @@ class AnimaTrainingLoop:
         elif opt.backprop_passes:
             opt = replace(opt, backprop_passes=0)
         if not any(selected):
+            return None, None
+        mask = None if all(selected) else torch.tensor(selected, dtype=torch.bool, device=timestep.device)
+        return opt, mask
+
+    @contextmanager
+    def scope(self, transformer, timestep, rows, scale=1., preview=False):
+        opt, mask = self.select(timestep, rows, scale, preview)
+        if opt is None:
             yield
             return
-        mask = None if all(selected) else torch.tensor(selected, dtype=torch.bool, device=timestep.device)
         with reuse_blocks(transformer, opt, mask):
             yield
 

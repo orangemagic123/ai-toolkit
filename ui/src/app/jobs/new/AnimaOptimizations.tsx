@@ -2,9 +2,9 @@
 
 import Card from '@/components/Card';
 import type { AnimaOptimizationConfig, ProcessConfig } from '@/types';
-import { animaDepth, animaLoopError, defaultAnimaLoop, loopProfile } from '@/utils/animaLoop';
+import { animaDepth, animaLoopError, defaultAnimaLoop, jointFamily, loopProfile, supportsReduction, trainingLabel } from '@/utils/animaLoop';
 import { defaultAnimaOptimizations, animaOptimizationError } from '@/utils/animaOptimizations';
-import { resolveTopK, topkError, topkStop, topkTargets } from '@/utils/topkLora';
+import { resolveTopK, topkError, topkStop, targetsFor } from '@/utils/topkLora';
 
 type Props = {
   processConfig: ProcessConfig;
@@ -12,13 +12,19 @@ type Props = {
 };
 
 export default function AnimaOptimizations({ processConfig: proc, onChange }: Props) {
-  if (!animaDepth(proc.model?.arch)) return null;
-  const cfg = { ...defaultAnimaOptimizations, ...proc.train.anima_optimizations };
+  const depth = animaDepth(proc.model?.arch);
+  if (!depth) return null;
+  const family = jointFamily(proc.model.arch);
+  const label = trainingLabel(proc.model.arch);
+  const moss = family === 'moss_image';
+  const reducible = supportsReduction(proc.model.arch);
+  const cfg = { ...defaultAnimaOptimizations, ...(family ? { fuse_qkv: false } : {}), ...proc.train.anima_optimizations };
   const update = (patch: Partial<AnimaOptimizationConfig>) => onChange({ ...cfg, ...patch });
   const error = animaOptimizationError(proc);
   const model = proc.model;
   const custom = proc.train.attention_backend && proc.train.attention_backend !== 'native';
-  const fallback = custom || model.low_vram || model.quantize || model.layer_offloading ||
+  const noPacking = !!family && !!(model.low_vram || model.quantize);
+  const fallback = custom || (!family && (model.low_vram || model.quantize)) || model.layer_offloading ||
     (model.compile && !model.block_compile);
   const net = proc.network;
   const totalSteps = proc.train.train_duration_unit === 'epochs' ? null : (proc.train.steps ?? 1000);
@@ -53,7 +59,9 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
   const reduced = cfg.fold_mode !== 'off';
   const overlap = (start: number, end: number) =>
     Math.max(0, Math.min(loop.last_block, end) - Math.max(loop.first_block, start) + 1);
-  const rsUnsupported = animaDepth(model.arch) !== 28 ||
+  const scale = moss ? 1.5 : 1;
+  const [a, b, c, d] = [2, 4, 22, 26].map(n => n * scale);
+  const rsUnsupported = !reducible ||
     !rsAdapter || proc.train.train_text_encoder || proc.train.train_unet === false ||
     (proc.train.dtype && !['bf16', 'bfloat16'].includes(proc.train.dtype));
   const replayCompile = model.compile && model.block_compile && cfg.dynamic_sequence &&
@@ -61,7 +69,7 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
   const selectedRS = [cfg.rs_memory, cfg.rs_memory && cfg.rs_replay, cfg.rs_lora, cfg.rs_norm].filter(Boolean).length;
   const allRS = selectedRS === 4;
   return (
-    <Card title="Anima · 학습 가속" toggled={cfg.enabled} onToggle={enabled => update({ enabled })}>
+    <Card title={`${label} · 학습 가속`} toggled={cfg.enabled} onToggle={enabled => update({ enabled })}>
       <div className="grid gap-3 py-2 text-sm text-gray-200 md:grid-cols-2">
         <label className="flex flex-col gap-1">
           DiT 어텐션
@@ -78,25 +86,26 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
         </label>
         <div className="flex flex-col gap-2">
           {([
-            ['fuse_qkv', '고정 가중치 QKV / KV 통합'],
-            ['dynamic_sequence', '블록 컴파일 시 이미지 토큰 길이만 동적으로 처리'],
+            ['fuse_qkv', family ? '고정 가중치 QKV 통합 · GQA' : '고정 가중치 QKV / KV 통합'],
+            ['dynamic_sequence', family ? '블록 컴파일 시 이미지·텍스트·참조 시퀀스 길이를 동적으로 처리' : '블록 컴파일 시 이미지 토큰 길이만 동적으로 처리'],
             ['fast_lokr', 'Full LoKr + DoRA 연산 최적화'],
-            ['cache_conditioning', 'Qwen + LLM Adapter 최종 조건 캐시'],
-          ] as const).map(([key, label]) => (
+            ['cache_conditioning', family ? '텍스트 인코더 출력 캐시' : 'Qwen + LLM Adapter 최종 조건 캐시'],
+          ] as const).filter(([key]) => !moss || key !== 'fuse_qkv').map(([key, label]) => (
             <label key={key} className="flex items-center gap-2">
-              <input type="checkbox" checked={cfg[key]} onChange={e => update({ [key]: e.target.checked })} />
+              <input type="checkbox" checked={key === 'fuse_qkv' && noPacking ? false : cfg[key]} disabled={key === 'fuse_qkv' && noPacking}
+                onChange={e => update({ [key]: e.target.checked })} />
               {label}
             </label>
           ))}
         </div>
         <fieldset className="flex flex-col gap-2 border-t border-gray-700 pt-3 md:col-span-2">
           <legend className="pr-3 text-sm font-medium">
-            RS 가속 · Anima Base{rsAdapter && ` · ${rsAdapter}`}
+            RS 가속 · {family ? label : 'Anima Base'}{rsAdapter && ` · ${rsAdapter}`}
           </legend>
           {topk && !rsUnsupported && (
             <div className="rounded-md border border-gray-700 bg-gray-950/40 px-3 py-2 text-xs leading-5 text-gray-300" aria-live="polite">
               <p className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-                <span className="font-medium text-gray-100">{topkTargets[topk.target]}</span>
+                <span className="font-medium text-gray-100">{targetsFor(model.arch)[topk.target]}</span>
                 <span className="tabular-nums">
                   {`Rank ${topk.rank} · K ${anneal ? `${topk.k_start} → ` : ''}${topk.k} · ${topk.gradient === 'ste' ? 'STE' : 'Hard'}`}
                 </span>
@@ -115,13 +124,13 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
               aria-live="polite"
             >
               <p className="flex flex-wrap items-center justify-between gap-x-2 font-medium">
-                <span>{extra ? `Anima Loop 적용 시 블록 호출 28 → ${total(28)}회` : 'Anima Loop · 현재 설정에서는 반복 없음'}</span>
+                <span>{extra ? `${label} Loop 적용 시 블록 호출 ${depth} → ${total(depth)}회` : `${label} Loop · 현재 설정에서는 반복 없음`}</span>
                 <span className="tabular-nums">{`RS ${selectedRS}/4 선택`}</span>
               </p>
               {reduced && (
                 <p className="tabular-nums">
                   {cfg.fold_mode === 'fold' ? 'Fold' : 'Route'}
-                  {` · 전체 토큰 ${calls(4, overlap(0, 1) + overlap(26, 27))}회 · 약 1/4 토큰 ${calls(6, overlap(2, 3) + overlap(22, 25))}회 · 약 1/16 토큰 ${calls(18, overlap(4, 21))}회`}
+                  {` · 전체 토큰 ${calls(depth - d + a, overlap(0, a - 1) + overlap(d, depth - 1))}회 · 약 1/4 토큰 ${calls(b - a + d - c, overlap(a, b - 1) + overlap(c, d - 1))}회 · 약 1/16 토큰 ${calls(c - b, overlap(b, c - 1))}회`}
                 </p>
               )}
               {extra > 0 && loop.backprop_passes > 0 && loop.backprop_passes < loop.passes && (
@@ -163,7 +172,7 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
               )}
               <label className="flex items-center gap-2">
                 <input type="checkbox" name="rs_replay" checked={cfg.rs_replay} onChange={e => update({ rs_replay: e.target.checked })} />
-                체크포인트에서 셀프 어텐션 결과 재사용
+                {family ? '체크포인트에서 Joint Attention 결과 재사용' : '체크포인트에서 셀프 어텐션 결과 재사용'}
               </label>
               <p className={`text-xs leading-5 ${cfg.rs_replay && !replayCompile ? 'text-amber-300' : 'text-gray-400'}`}>
                 {cfg.rs_replay && !replayCompile && '현재 설정에서는 셀프 어텐션 재사용을 건너뜁니다. '}
@@ -174,10 +183,10 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
           <label className="flex items-center gap-2">
             <input type="checkbox" name="rs_lora" checked={cfg.rs_lora} onChange={e => update({ rs_lora: e.target.checked })} />
             {validTopK ? (lokrDora ? 'TopKLoRA 및 LoKr + DoRA 중간값 절약' : 'TopKLoRA 중간값 절약')
-              : lokrDora ? 'LoKr + DoRA 중간값 절약 · 역전파 때 가중치와 GELU 출력 복원'
+              : lokrDora ? (family ? 'LoKr + DoRA 중간값 절약 · 역전파 때 가중치와 게이트 활성값 복원' : 'LoKr + DoRA 중간값 절약 · 역전파 때 가중치와 GELU 출력 복원')
               : lokr && !topk ? 'LoKr 중간값 절약 · 역전파 때 인자별 행렬곱 복원'
               : dora ? 'DoRA 중간값 절약 · 역전파 때 어댑터 출력 복원'
-              : regularLora ? 'LoRA 중간값 절약 · 지원 시 Triton으로 MLP 연산 통합' : '어댑터 중간값 절약'}
+              : regularLora ? (family ? 'LoRA 중간값 절약 · MLP 게이트 활성값 복원' : 'LoRA 중간값 절약 · 지원 시 Triton으로 MLP 연산 통합') : '어댑터 중간값 절약'}
           </label>
           {topk && !rsUnsupported && cfg.rs_lora && (
             <p className="text-xs leading-5 text-gray-400">
@@ -187,7 +196,8 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
                 ? '토큰별 선택 마스크를 보관하고 STE에 필요한 softmax는 역전파 때 계산합니다.'
                 : 'Hard 방식은 역전파에 필요한 선택 결과를 불리언 마스크로 보관합니다.'}
               {lokrDora && ' LoKr + DoRA는 역전파 때 가중치를 복원합니다.'}
-              {topkMlp && (topk.rank <= 128
+              {topkMlp && family && ` MLP의 ${moss ? 'SiTU' : 'SwiGLU'} 중간값은 역전파 때 복원합니다.`}
+              {topkMlp && !family && (topk.rank <= 128
                 ? ' MLP의 두 투영이 사전 검사를 통과하면 Triton으로 연산을 통합합니다.'
                 : ' Rank 128을 넘는 MLP는 PyTorch로 GELU 출력을 복원합니다.')}
             </p>
@@ -201,14 +211,14 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
               ? 'VRAM은 선택한 레이어와 전체 Rank, 이미지·텍스트 토큰 수를 기준으로 계산합니다.'
               : lokrDora
               ? '선택한 레이어의 크기로 VRAM을 계산합니다. Full LoKr는 검사 통과 시 Triton으로 역전파 연산을 통합하고, 분해형은 PyTorch로 중간값을 복원합니다.'
-              : '28블록 Anima Base · BF16에서 LoRA, LoKr, DoRA, LoKr + DoRA, TopKLoRA 및 LoKr + DoRA + TopKLoRA를 지원합니다.'}
+              : `${family ? depth + '블록 ' + label : '28블록 Anima Base'} · BF16에서 LoRA, LoKr, DoRA, LoKr + DoRA, TopKLoRA 및 LoKr + DoRA + TopKLoRA를 지원합니다.`}
             {lokr && !net?.use_dora && topk && ' 혼합형에서 RS를 사용하려면 Target에서 Use DoRA · LoKr를 켜세요.'}
           </p>
           {(cfg.rs_lora || cfg.rs_memory || cfg.rs_norm) && rsUnsupported && (
             <p className="text-xs text-amber-300">현재 모델, 어댑터 또는 학습 설정에서는 RS 가속을 건너뜁니다.</p>
           )}
         </fieldset>
-        {(animaDepth(model.arch) === 28 || cfg.fold_mode !== 'off') && (
+        {(reducible || cfg.fold_mode !== 'off') && (
           <fieldset className="min-w-0 space-y-3 border-t border-gray-700 pt-3 md:col-span-2">
             <legend className="pr-3 text-sm font-medium">
               이미지 토큰 축소{' '}
@@ -225,14 +235,14 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
                     onChange={e => update({ fold_mode: e.target.value as AnimaOptimizationConfig['fold_mode'] })}
                   >
                     <option value="off">끄기 · 전체 토큰</option>
-                    <option value="fold" disabled={animaDepth(model.arch) !== 28}>Fold · 이웃 토큰 평균</option>
-                    <option value="route" disabled={animaDepth(model.arch) !== 28}>Route · 무작위 토큰 선택</option>
+                    <option value="fold" disabled={!reducible}>Fold · 이웃 토큰 평균</option>
+                    <option value="route" disabled={!reducible}>Route · 무작위 토큰 선택</option>
                   </select>
                 </label>
                 {cfg.fold_mode !== 'off' && (
                   <p className="text-xs leading-5 text-gray-400">
                     {cfg.fold_mode === 'fold'
-                      ? '2×2 영역을 두 번 접어 중앙 18개 블록을 계산한 뒤 변화량을 원래 위치에 더합니다.'
+                      ? `2×2 영역을 두 번 접어 중앙 ${c - b}개 블록을 계산한 뒤 변화량을 원래 위치에 더합니다.`
                       : '두 번에 걸쳐 토큰의 1/4씩을 선택합니다. 나머지는 중간 블록을 건너뛰고 원래 위치로 돌아갑니다.'}
                     {loop.enabled && (cfg.fold_mode === 'fold'
                       ? ' 루프가 축소·복원 경계를 지나면 각 블록에 맞게 토큰 수를 조절합니다.'
@@ -243,8 +253,8 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
               {cfg.fold_mode === 'off' ? (
                 <p className="self-center text-xs leading-5 text-gray-400">
                   {loop.enabled
-                    ? 'Anima Loop와 함께 Fold 또는 Route를 선택할 수 있습니다. 현재는 전체 토큰으로 학습합니다.'
-                    : 'Anima Base의 중간 블록에서만 이미지 토큰 수를 줄입니다. 샘플 생성과 검증에는 전체 토큰을 사용합니다.'}
+                    ? `${label} Loop와 함께 Fold 또는 Route를 선택할 수 있습니다. 현재는 전체 토큰으로 학습합니다.`
+                    : `${family ? label : 'Anima Base'}의 중간 블록에서만 이미지 토큰 수를 줄입니다. 샘플 생성과 검증에는 전체 토큰을 사용합니다.`}
                 </p>
               ) : (
                 <div className="min-w-0 space-y-2">
@@ -298,7 +308,8 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
                   </div>
                 )}
                 <p role="note" className="rounded border border-amber-400/30 bg-amber-400/5 px-3 py-2 text-xs leading-5 text-amber-200">
-                  학습 방향이 달라져 원본 Anima에서 결과가 나빠질 수 있습니다. 샘플 생성과 검증에는 전체 토큰을 사용합니다.
+                  {family && '학습 이미지 토큰만 줄이고 텍스트와 참조 이미지는 유지합니다. '}
+                  학습 방향이 달라져 원본 모델에서 결과가 나빠질 수 있습니다. 샘플 생성과 검증에는 전체 토큰을 사용합니다.
                 </p>
               </>
             )}
@@ -322,14 +333,24 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
               모든 데이터셋에 텍스트 캐시를 적용합니다. 각 캡션 종류와 길이별로 변형을 미리 만들어
               반복 선택하므로 첫 준비 시간과 디스크 사용량이 늘어납니다. 매번 새로 섞으려면 캐시를 끄세요.
               캐시 배치 크기는 학습 배치와 무관하며 VRAM 부족 시 자동으로 줄어듭니다.
+              {family && ` BF16 512토큰 기준으로 캡션 하나당 약 ${moss ? 4 : 30} MiB를 사용합니다. 캡션 변형 수와 디스크 여유를 확인하세요.`}
             </p>
           </>
         )}
       </div>
       {fallback ? (
-        <p className="text-xs text-amber-300">양자화, 오프로딩, Low VRAM, 전체 모델 컴파일 또는 별도 어텐션 설정을 유지하기 위해 어텐션과 RS 가속은 건너뜁니다.</p>
+        <p className="text-xs text-amber-300">{family
+          ? '레이어 오프로딩, 전체 모델 컴파일 또는 별도 어텐션 설정이 켜져 있어 어텐션과 RS 가속을 건너뜁니다.'
+          : '양자화, 오프로딩, Low VRAM, 전체 모델 컴파일 또는 별도 어텐션 설정을 유지하기 위해 어텐션과 RS 가속은 건너뜁니다.'}</p>
+      ) : noPacking ? (
+        <p className="text-xs text-gray-400">
+          {moss ? 'MOSS-Image는 QKV가 이미 통합되어 있습니다.' : '양자화 또는 Low VRAM 사용 시 추가 QKV 통합을 끕니다.'}
+          {' '}기존 가중치 형식을 유지하며 양자화된 층의 임시 메모리도 고려합니다. 실제 가속 적용 여부는 학습 로그에서 확인하세요.
+        </p>
       ) : (
-        <p className="text-xs text-gray-400">QKV 통합은 추가 VRAM을 사용합니다. 블록 컴파일은 기존 설정을 따릅니다.</p>
+        <p className="text-xs text-gray-400">
+          {moss ? 'MOSS-Image는 QKV가 이미 통합되어 있습니다.' : 'QKV 통합은 추가 VRAM을 사용합니다.'} 블록 컴파일은 기존 설정을 따릅니다.
+        </p>
       )}
       {error && <p role="alert" className="text-sm text-red-400">{error}</p>}
     </Card>

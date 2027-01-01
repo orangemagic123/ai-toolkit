@@ -134,9 +134,14 @@ class MossImagePipeline:
         for step_index in range(num_steps):
             sigma, sigma_next = sigmas[step_index], sigmas[step_index + 1]
             timestep = (sigma * NUM_TRAIN_TIMESTEPS).reshape(1)
+            loop_kwargs = {}
+            if getattr(model, "training_loop", None) is not None:
+                from ...joint_training.execution import preview_options
+                loop_kwargs = preview_options(model, timestep)
             # CFG combines fp32 predictions even though the DiT runs in bf16
             pred = transformer(
-                latents, timestep, cond, cond_mask, ref_kv_cache=cond_cache, **ref_kwargs
+                latents, timestep, cond, cond_mask, ref_kv_cache=None if loop_kwargs else cond_cache,
+                **ref_kwargs, **loop_kwargs,
             ).float()
             if do_cfg:
                 pred_uncond = transformer(
@@ -145,8 +150,9 @@ class MossImagePipeline:
                     uncond,
                     uncond_mask,
                     skip_layers=uncond_skip_layers,
-                    ref_kv_cache=uncond_cache,
+                    ref_kv_cache=None if loop_kwargs else uncond_cache,
                     **ref_kwargs,
+                    **loop_kwargs,
                 ).float()
                 pred = pred_uncond + guidance_scale * (pred - pred_uncond)
             if getattr(model, "sample_step_hook", None) is not None:

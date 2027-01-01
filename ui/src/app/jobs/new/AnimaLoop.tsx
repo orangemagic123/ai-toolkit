@@ -4,6 +4,8 @@ import Card from '@/components/Card';
 import type { AnimaLoopConfig, ProcessConfig } from '@/types';
 import {
   animaDepth,
+  jointFamily,
+  trainingLabel,
   animaLoopError,
   defaultAnimaLoop,
   loopProfile,
@@ -58,6 +60,7 @@ type Props = {
 
 export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
   const depth = animaDepth(proc.model?.arch);
+  const joint = jointFamily(proc.model?.arch);
   if (!depth) return null;
   const cfg = { ...defaultAnimaLoop, ...proc.train.anima_loop };
   const update = (patch: Partial<AnimaLoopConfig>) => onChange({ ...cfg, ...patch });
@@ -90,7 +93,7 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
   const percent = Math.round(cfg.probability * 1000000) / 10000;
 
   return (
-    <Card title="Anima Loop Training · 루프 학습" toggled={cfg.enabled === true} onToggle={toggle}>
+    <Card title={`${trainingLabel(proc.model.arch)} Loop Training · 루프 학습`} toggled={cfg.enabled === true} onToggle={toggle}>
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-800 pb-3">
         <div className="flex flex-wrap items-center gap-2">
           {([1, 0.5] as const).map(p => {
@@ -200,7 +203,7 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
                 }
               }}
             >
-              <option value="progress">추론 진행률 · Simple</option>
+              <option value="progress">{joint ? '참조 진행률 · Simple' : '추론 진행률 · Simple'}</option>
               <option value="timestep">학습 Timestep 직접 지정</option>
             </select>
           </label>
@@ -262,7 +265,9 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
                 />
               </div>
               <p className="text-xs leading-5 text-gray-400">
-                ComfyUI의 Simple 일정에서 구간을 환산합니다. 종료 지점은 제외합니다.
+                {joint
+                  ? 'Simple 기준으로 학습 Timestep 구간을 계산합니다. 모델의 실제 샘플러 일정과 다를 수 있습니다.'
+                  : 'ComfyUI의 Simple 일정에서 구간을 환산합니다. 종료 지점은 제외합니다.'}
               </p>
             </>
           )}
@@ -298,7 +303,7 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
               </div>
               {!custom && (
                 <p>
-                  추론 기준 {stepFrom + 1}~{stepTo} / {cfg.ref_steps}스텝
+                  {joint ? 'Simple 참조' : '추론 기준'} {stepFrom + 1}~{stepTo} / {cfg.ref_steps}스텝
                 </p>
               )}
               {inactive ? (
@@ -337,7 +342,8 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
             ) : (
               '샘플은 일반 추론으로 생성합니다.'
             )}{' '}
-            ComfyUI에서는 루프 노드를 따로 설정하세요.
+            {joint ? '루프는 학습 가중치에 저장되지 않습니다. 편집 샘플은 반복 구간에서 참조 K/V를 다시 계산합니다.'
+              : 'ComfyUI에서는 루프 노드를 따로 설정하세요.'}
           </p>
         </div>
       </div>
