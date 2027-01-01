@@ -12,6 +12,7 @@ from optimum.quanto import QTensor
 from transformers import CLIPTextModel
 from toolkit.models.lokr import LokrModule
 from toolkit.topk_lora import topk_features
+from toolkit.util.anima_forward import anima_training_forward
 from toolkit.util.layer_filter import LayerFilter
 
 from .config_modules import NetworkConfig
@@ -221,11 +222,11 @@ class TopKLoRAModule(LoRAModule):
     def _lora_down_forward(self, x):
         network = self.network_ref()
         compact = getattr(self, "_anima_rs_topk", None)
-        if compact is not None and self.training and torch.is_grad_enabled():
+        if compact is not None and self.training and anima_training_forward():
             # Both packed QKV and ordinary Linear calls use this projection.
             return compact(self.lora_down(x), network)
         schedule = getattr(network, "_anima_topk_schedule", None)
-        if schedule is not None and torch.is_grad_enabled():
+        if schedule is not None and anima_training_forward():
             return schedule(self.lora_down(x), network.topk_lora, self.training)
         return topk_features(
             self.lora_down(x), network.topk_k, network.topk_lora, training=self.training,

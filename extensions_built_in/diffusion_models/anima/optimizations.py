@@ -16,6 +16,7 @@ from diffusers.models.transformers.transformer_cosmos import CosmosAttnProcessor
 
 from toolkit.lora_special import LoRAModule, TopKLoRAModule
 from toolkit.models.lokr import LokrModule
+from toolkit.util.anima_forward import anima_training_forward
 
 
 def _backend_context(backend):
@@ -130,7 +131,7 @@ class AnimaAttention:
     def __call__(self, attn, hidden_states, encoder_hidden_states=None,
                  attention_mask=None, image_rotary_emb=None):
         # Preview/inference, custom masks and nonstandard calls keep their processor.
-        if (not torch.is_grad_enabled() or attention_mask is not None or
+        if (not anima_training_forward() or attention_mask is not None or
                 self.cross != (encoder_hidden_states is not None)):
             return self.original(attn, hidden_states, encoder_hidden_states, attention_mask, image_rotary_emb)
         context = encoder_hidden_states if self.cross else hidden_states
@@ -161,7 +162,7 @@ class AnimaAttention:
 def mark_sequence(module, args):
     # Diffusers has already flattened the patch grid before calling a Cosmos block.
     # Soft marks allow kernel-specific guards (including the 4096 boundary).
-    if not args or torch.compiler.is_compiling() or not torch.is_grad_enabled():
+    if not args or torch.compiler.is_compiling() or not anima_training_forward():
         return
     torch._dynamo.maybe_mark_dynamic(args[0], 1)
     if len(args) > 4 and isinstance(args[4], tuple):

@@ -2,7 +2,7 @@
 
 import Card from '@/components/Card';
 import type { AnimaOptimizationConfig, ProcessConfig } from '@/types';
-import { animaDepth, animaLoopError, defaultAnimaLoop, extraLoopCalls } from '@/utils/animaLoop';
+import { animaDepth, animaLoopError, defaultAnimaLoop, loopProfile } from '@/utils/animaLoop';
 import { defaultAnimaOptimizations, animaOptimizationError } from '@/utils/animaOptimizations';
 import { resolveTopK, topkError, topkStop, topkTargets } from '@/utils/topkLora';
 
@@ -49,11 +49,10 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
   else if (dora) rsAdapter = 'DoRA';
   else if (regularLora) rsAdapter = 'LoRA';
   const loop = { ...defaultAnimaLoop, ...proc.train.anima_loop };
-  const extra = extraLoopCalls(loop);
+  const { extra, calls, total } = loopProfile(loop);
   const reduced = cfg.fold_mode !== 'off';
-  const visits = (start: number, end: number) => end - start + 1 + (extra > 0
-    ? Math.max(0, Math.min(loop.last_block, end) - Math.max(loop.first_block, start) + 1) * (loop.passes - 1)
-    : 0);
+  const overlap = (start: number, end: number) =>
+    Math.max(0, Math.min(loop.last_block, end) - Math.max(loop.first_block, start) + 1);
   const rsUnsupported = animaDepth(model.arch) !== 28 ||
     !rsAdapter || proc.train.train_text_encoder || proc.train.train_unet === false ||
     (proc.train.dtype && !['bf16', 'bfloat16'].includes(proc.train.dtype));
@@ -116,14 +115,17 @@ export default function AnimaOptimizations({ processConfig: proc, onChange }: Pr
               aria-live="polite"
             >
               <p className="flex flex-wrap items-center justify-between gap-x-2 font-medium">
-                <span>{extra ? `Anima Loop 적용 시 블록 호출 28 → ${28 + extra}회` : 'Anima Loop · 현재 설정에서는 반복 없음'}</span>
+                <span>{extra ? `Anima Loop 적용 시 블록 호출 28 → ${total(28)}회` : 'Anima Loop · 현재 설정에서는 반복 없음'}</span>
                 <span className="tabular-nums">{`RS ${selectedRS}/4 선택`}</span>
               </p>
               {reduced && (
                 <p className="tabular-nums">
                   {cfg.fold_mode === 'fold' ? 'Fold' : 'Route'}
-                  {` · 전체 토큰 ${visits(0, 1) + visits(26, 27)}회 · 약 1/4 토큰 ${visits(2, 3) + visits(22, 25)}회 · 약 1/16 토큰 ${visits(4, 21)}회`}
+                  {` · 전체 토큰 ${calls(4, overlap(0, 1) + overlap(26, 27))}회 · 약 1/4 토큰 ${calls(6, overlap(2, 3) + overlap(22, 25))}회 · 약 1/16 토큰 ${calls(18, overlap(4, 21))}회`}
                 </p>
+              )}
+              {extra > 0 && loop.backprop_passes > 0 && loop.backprop_passes < loop.passes && (
+                <p>{`반복 대상은 마지막 최대 ${loop.backprop_passes}회만 역전파합니다. 순전파만 수행하는 호출은 체크포인트와 어텐션 캐시에서 제외합니다.`}</p>
               )}
               {extra > 0 && (!reduced || !cfg.fold_direct) && (
                 <p>자동 조절을 켜면 한 장만 반복해도 배치 전체의 메모리를 계산합니다. 재사용 대상으로 선택된 호출은 셀프 어텐션 결과를 따로 보관합니다.</p>

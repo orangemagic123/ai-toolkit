@@ -128,6 +128,8 @@ class _ReducedForward:
         def visit(fn, hidden, level):
             args = (hidden, text, timestep, temb, self.phases[level], *rest)
             self.ordinal += 1
+            if not torch.is_grad_enabled():
+                return fn(*args)
             if self.dispatch is not None:
                 return self.dispatch(self.ordinal - 1, fn, args)
             if checkpoint is not None:
@@ -142,7 +144,10 @@ class _ReducedForward:
                 hidden, *skips = self._move(current, level)
                 return (visit(fn, hidden, level), *skips)
 
-            result = block.run(state, invoke)
+            # Only skip pairs that bypass every visit are outside the loop
+            # state. Their gradients must survive a truncated Range.
+            outer_pairs = min(_LEVELS[j] for j in self.visits[i])
+            result = block.run(state, invoke, outer_pairs=outer_pairs)
             self.stack = result[1:]
             return result[0]
         self.stack = state[1:]

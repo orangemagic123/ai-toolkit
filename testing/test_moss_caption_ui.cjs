@@ -211,17 +211,71 @@ delete rsProc.network.topk_lora;
 const loopForm = () => AnimaLoop({
   processConfig: rsProc, onChange: cfg => { rsProc.train.anima_loop = clone(cfg); },
 });
+const loopField = name => {
+  const field = elements(loopForm()).find(n => n.props?.name === name);
+  if (typeof field?.type !== 'function') return field?.props;
+  return elements(field.type(field.props)).find(n => n.type === 'input')?.props;
+};
+const loopNumber = (name, valueAsNumber) => loopField(name).onChange({ currentTarget: { valueAsNumber } });
+const loopSwitch = (name, checked) => loopField(name).onChange({ target: { checked } });
 const foldOption = mode => rsFields().find(n => n.type === 'option' && n.props.value === mode)?.props;
 const noLoop = clone(rsProc);
 loopForm().props.onToggle(true);
 assert.equal(skipWarning(), false);
 assert.ok(rsText('28 → 36회'));
 assert.ok(rsText('RS 4/4 선택'));
+assert.equal(loopField('random_depth').checked, false);
+assert.equal(loopField('truncated_backprop').checked, false);
+assert.equal(loopField('min_passes'), undefined);
+assert.equal(loopField('backprop_passes'), undefined);
+loopNumber('passes', 4);
+loopSwitch('random_depth', true);
+loopSwitch('truncated_backprop', true);
+loopNumber('backprop_passes', 2);
+assert.equal(loopField('min_passes').max, 4);
+assert.equal(loopField('backprop_passes').max, 4);
+assert.ok(rsText('28 → 28~52회') && rsText('마지막 최대 2회'));
+assert.ok(elements(loopForm()).some(n => String(n.props?.children).includes('Layer는 블록마다')));
+const profile = animaLoop.loopProfile(rsProc.train.anima_loop);
+assert.equal(profile.meanExtra, 12);
+assert.equal(profile.repeatShare, .75);
+assert.deepEqual(clone(profile.breakdown(28)), [
+  { passes: 1, forwardOnly: 0, backward: 1, blocks: 28 },
+  { passes: 2, forwardOnly: 0, backward: 2, blocks: 36 },
+  { passes: 3, forwardOnly: 1, backward: 2, blocks: 44 },
+  { passes: 4, forwardOnly: 2, backward: 2, blocks: 52 },
+]);
+assert.equal(elements(loopForm()).filter(n => n.type === 'li').length, 4);
+assert.ok(elements(loopForm()).some(n => n.props?.children === '블록 호출 52회'));
+loopNumber('min_passes', 2);
+assert.equal(elements(loopForm()).filter(n => n.type === 'li').length, 3);
+assert.ok(rsText('28 → 36~52회'));
+assert.equal(animaLoop.animaLoopError(rsProc), null);
+const savedDepth = clone(rsProc.train.anima_loop);
+for (const invalid of [
+  { random_depth: 1 }, { min_passes: 0 }, { min_passes: 5 }, { min_passes: 2.1 },
+  { backprop_passes: -1 }, { backprop_passes: 5 }, { backprop_passes: 1.1 }, { backprop_passes: true },
+]) {
+  rsProc.train.anima_loop = { ...savedDepth, ...invalid };
+  assert.ok(animaLoop.animaLoopError(rsProc), JSON.stringify(invalid));
+}
+rsProc.train.anima_loop = savedDepth;
+loopSwitch('random_depth', false);
+assert.ok(rsText('28 → 52회'));
+assert.equal(loopField('backprop_passes').value, 2);
+loopSwitch('truncated_backprop', false);
+assert.equal(rsProc.train.anima_loop.backprop_passes, 0);
+assert.equal(elements(loopForm()).filter(n => n.type === 'li').length, 0);
+loopSwitch('random_depth', true);
+loopSwitch('truncated_backprop', true);
+assert.equal(loopField('min_passes').value, 2);
 assert.equal(foldOption('fold').disabled, false);
 assert.equal(foldOption('route').disabled, false);
 assert.equal(acceleration.animaOptimizationError(rsProc), null);
 elements(loopForm()).find(n => n.type === 'button' && n.props.children === 'C 혼합 · 50%').props.onClick();
 assert.equal(rsProc.train.anima_loop.probability, .5);
+assert.equal(rsProc.train.anima_loop.random_depth, false);
+assert.equal(rsProc.train.anima_loop.backprop_passes, 0);
 assert.deepEqual(rsProc.train.anima_optimizations, noLoop.train.anima_optimizations);
 Object.assign(rsProc.train.anima_loop, { mode: 'range', first_block: 0, last_block: 3, passes: 4 });
 assert.ok(rsText('28 → 40회'));
@@ -364,6 +418,17 @@ for (const network of [
       rsInput('fold_direct').onChange({ target: { checked: true } });
       assert.ok(rsText('셀프 어텐션 재사용을 건너뜁니다'));
       rsInput('fold_direct').onChange({ target: { checked: false } });
+      const beforeDepth = clone(rsProc.train.anima_loop);
+      Object.assign(rsProc.train.anima_loop, { passes: 4, random_depth: true, min_passes: 1, backprop_passes: 2 });
+      assert.equal(animaLoop.animaLoopError(rsProc), null);
+      assert.equal(acceleration.animaOptimizationError(rsProc), null);
+      assert.ok(rsText('RS 4/4 선택') && rsText('마지막 최대 2회'));
+      assert.ok(rsText(mode === 'layer' ? '1/16 토큰 18~42회' : '전체 토큰 4~10회'));
+      const reload = migrateJobConfig(YAML.parse(YAML.stringify(savedJob))).config.process[0];
+      assert.deepEqual(clone(reload.train.anima_loop), clone(rsProc.train.anima_loop));
+      assert.equal(reload.train.anima_optimizations.fold_mode, value);
+      assert.equal(reload.train.anima_optimizations.rs_replay, true);
+      rsProc.train.anima_loop = beforeDepth;
       loopForm().props.onToggle(false);
       assert.equal(foldSelect().value, value);
       loopForm().props.onToggle(true);
@@ -373,6 +438,14 @@ for (const network of [
 }
 Object.assign(rsProc, beforeCombined);
 console.log('Anima Fold/Route + Loop + all RS settings, 6 adapter layouts and serialization passed');
+const depthPath = path.join(__dirname, '../config/examples/train_topklora_anima_loop_depth_rs_vast.yaml');
+const depthProc = migrateJobConfig(YAML.parse(fs.readFileSync(depthPath, 'utf8'))).config.process[0];
+assert.equal(animaLoop.animaLoopError(depthProc), null);
+assert.equal(acceleration.animaOptimizationError(depthProc), null);
+assert.equal(topk.topkError(depthProc), null);
+assert.equal(animaLoop.loopProfile(depthProc.train.anima_loop).total(28), '28~52');
+assert.equal(depthProc.train.anima_loop.backprop_passes, 2);
+console.log('Anima random depth + truncated backpropagation, presets, estimates and YAML round trips passed');
 const examplePath = path.join(__dirname, '../config/examples/train_topklora_anima_fold_loop_rs_vast.yaml');
 const exampleJob = migrateJobConfig(YAML.parse(fs.readFileSync(examplePath, 'utf8')));
 const exampleProc = exampleJob.config.process[0];

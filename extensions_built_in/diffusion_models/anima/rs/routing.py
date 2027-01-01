@@ -2,7 +2,6 @@
 # Adapted from RS Anima boost routing.py for ai-toolkit. See NOTICE.
 """Plan ordinary autograd vs. checkpoint replay outside compiled Cosmos blocks."""
 from functools import lru_cache
-from itertools import count
 from typing import NamedTuple
 
 import torch
@@ -204,7 +203,8 @@ def plan_counts(free, reserve_mib, batch, tokens, context, width, depth, rank, *
 
 
 def reduced_routes(free, reserve_mib, batch, lengths, context, width, rank, checked, *,
-                   compact=False, cache=False, first_grad=True, lokr=None, topk=None):
+                   compact=False, cache=False, first_grad=True, lokr=None, topk=None,
+                   forward_only=(), detached=()):
     """Choose visit ordinals, not block IDs. Each grid has a different cost.
 
     lengths is grouped by outer slot so a repeated Range can traverse multiple
@@ -220,6 +220,8 @@ def reduced_routes(free, reserve_mib, batch, lengths, context, width, rank, chec
     if len(tokens) > len(lengths):
         left -= 6 * peak  # initial and interpolated states, including skip rows
     for i, n in enumerate(tokens):
+        if i in forward_only:
+            continue
         image, saved, _ = costs[n]
         left -= image
         if i not in checked:
@@ -230,7 +232,7 @@ def reduced_routes(free, reserve_mib, batch, lengths, context, width, rank, chec
         # In particular a 256-token coarse grid must not cache a 512-token KV.
         for i in sorted(checked, key=lambda j: (tokens[j], j), reverse=True):
             n = tokens[i]
-            if n < 1024 or n <= context or (i == 0 and not first_grad):
+            if n < 1024 or n <= context or (i == 0 and not first_grad) or i in detached:
                 continue
             image = costs[n][0]
             price = image + image // 8
@@ -245,6 +247,20 @@ def reduced_routes(free, reserve_mib, batch, lengths, context, width, rank, chec
             kept.pop(i, None)
             bypass.add(i)
     return frozenset(bypass), frozenset(kept)
+
+
+def _loop_boundaries(blocks, counts):
+    """Return forward-only calls and the first differentiable calls after a cut."""
+    forward_only, detached = set(), set()
+    start = 0
+    for block, size in zip(blocks, counts):
+        if isinstance(block, _Reuse) and block.opt.forward_only_passes:
+            visits = block.forward_only_visits
+            forward_only.update(start + i for i in visits)
+            if not block.prefix_only:
+                detached.add(start + visits.stop)
+        start += size
+    return frozenset(forward_only), frozenset(detached)
 
 
 @lru_cache(maxsize=256)
@@ -340,10 +356,13 @@ class AdaptiveCheckpoints:
             self._clear_routes()
             self.log(f"[Anima RS] No CUDA memory telemetry, keeping configured checkpoints: {exc}")
             return
-        checked = checked_calls(counts, pct)
+        forward_only, detached = _loop_boundaries(self.blocks, counts) if looping else (frozenset(), frozenset())
+        tracked = depth - len(forward_only)
+        checked = checked_calls(counts, pct) - forward_only
         cache = (self.replay is not None and not self.replay.disabled and tokens >= 1024
                  and text.shape[1] < tokens and not any(arg is not None for arg in args[5:]))
-        key = (batch, tokens, text.shape[1], pct, cache, lengths if lengths is not None else counts)
+        key = (batch, tokens, text.shape[1], pct, cache, lengths if lengths is not None else counts,
+               forward_only, detached)
         old = self.last.get(key)
         # The first visit to a bucket may need new allocator segments during
         # backward. Reserve a little more until we can observe fragmentation.
@@ -352,23 +371,28 @@ class AdaptiveCheckpoints:
         if looping and self.topk is not None:
             # Repeated visits share master gradients, but can retain separate
             # BF16 casts of the same projection until the enclosing backward.
-            free -= (depth - len(counts)) * self.topk.cast_per_block
+            free -= max(0, tracked - len(counts)) * self.topk.cast_per_block
         if lengths is not None:
             self.bypass, self.cached = reduced_routes(
                 free, self.reserve_mib, batch, lengths, text.shape[1], width, self.rank, checked,
                 compact=self.compact, cache=cache, first_grad=x.requires_grad, lokr=self.lokr, topk=self.topk,
+                forward_only=forward_only, detached=detached,
             )
-            self._report(key, old, batch, tokens, text.shape[1], pct, counts, checked, lengths)
+            self._report(key, old, batch, tokens, text.shape[1], pct, counts, checked, lengths, len(forward_only))
             return
         affordable, retained = plan_counts(
-            free, self.reserve_mib, batch, tokens, text.shape[1], width, depth, self.rank,
-            compact=self.compact, minimum=depth - len(checked), cache=cache,
+            free, self.reserve_mib, batch, tokens, text.shape[1], width, tracked, self.rank,
+            compact=self.compact, minimum=tracked - len(checked), cache=cache,
             lokr=self.lokr, topk=self.topk, looping=looping,
         )
-        if old is not None and affordable == old[0] + 1 and affordable < depth:
+        if old is not None and affordable == old[0] + 1 and affordable < tracked:
             affordable = old[0]  # avoid jitter at an allocator boundary
             retained += int(cache)
-        extra = extra_direct(depth, pct, affordable, counts)
+        if forward_only:
+            additional = max(0, affordable - (tracked - len(checked)))
+            extra = frozenset(sorted(checked, reverse=True)[:additional])
+        else:
+            extra = extra_direct(depth, pct, affordable, counts)
         # A block can be visited many times with different inputs. Store only
         # the outer slot identity and local call ordinal, never a tensor.
         keys = []
@@ -380,24 +404,26 @@ class AdaptiveCheckpoints:
         self.bypass = frozenset(keys[i] for i in extra)
         # The first block often has a constant latent input. Its different
         # requires_grad flag would compile an extra graph for a single call.
-        candidates = checked - extra
+        candidates = checked - extra - detached
         if not x.requires_grad:
             candidates = candidates - {0}
         self.cached = frozenset(keys[i] for i in sorted(candidates, reverse=True)[:retained])
-        self._report(key, old, batch, tokens, text.shape[1], pct, counts, checked)
+        self._report(key, old, batch, tokens, text.shape[1], pct, counts, checked,
+                     forward_only=len(forward_only))
 
-    def _report(self, key, old, batch, tokens, context, pct, counts, checked, lengths=None):
+    def _report(self, key, old, batch, tokens, context, pct, counts, checked, lengths=None, forward_only=0):
         depth = sum(counts)
         replay = len(checked) - len(self.bypass)
-        affordable, retained = depth - replay, len(self.cached)
+        affordable, retained = depth - replay - forward_only, len(self.cached)
         if old != (affordable, retained):
             if len(self.last) >= 128:
                 self.last.clear()
             self.last[key] = (affordable, retained)
             self.log(f"[Anima RS] batch={batch}, tokens={tokens}, text={context}, "
-                     f"direct={depth - replay}/{depth}, checkpoint={replay}, cache_self={retained}, "
+                     f"direct={affordable}/{depth}, checkpoint={replay}, cache_self={retained}, "
                      f"configured={pct}%, headroom={self.reserve_mib} MiB"
                      + (f", loop_extra={depth - len(counts)}" if depth > len(counts) else "")
+                     + (f", forward_only={forward_only}" if forward_only else "")
                      + (f", reduced_tokens={sum(map(sum, lengths))}" if lengths is not None else ""))
 
     def begin_reduced(self, args, lengths):
@@ -431,13 +457,19 @@ class AdaptiveCheckpoints:
             if fn.training and torch.is_grad_enabled():
                 self._plan(args)
         key = id(fn)
-        if key in self.loop_checked:
+        split = key in self.loop_checked
+        if isinstance(fn, _Reuse) and fn.opt.forward_only_passes:
+            # Even before warm-up, without telemetry or after an OOM, never
+            # checkpoint the whole truncated recurrence and replay its prefix.
+            pct = self.control.percent if self.control is not None else 100
+            if fn.prefix_only or fn.slot not in checkpoint_indices(len(self.blocks), pct):
+                return fn(*args, **kwargs)
+            split = True
+        if split:
             # Checkpoint the original compiled block, never the temporary loop
             # wrapper. Each visit owns its own selective checkpoint context.
-            visits = count()
+            def invoke(visit, block, inputs, kw):
+                return self._dispatch((key, visit), block, inputs, kw, self.inner)
 
-            def invoke(block, hidden):
-                return self._dispatch((key, next(visits)), block, (hidden, *args[1:]), kwargs, self.inner)
-
-            return fn.run(args[0], invoke)
+            return fn.run_checkpointed(args, kwargs, invoke)
         return self._dispatch(key, fn, args, kwargs, self.original)

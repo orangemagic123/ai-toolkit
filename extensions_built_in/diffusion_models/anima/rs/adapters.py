@@ -8,6 +8,7 @@ from diffusers.models.activations import GELU
 from diffusers.models.attention import FeedForward
 
 from toolkit.lora_special import LoRAModule, TopKLoRAModule
+from toolkit.util.anima_forward import anima_training_forward
 from ..optimizations import _projection_adapter
 
 
@@ -155,7 +156,7 @@ class CompactFeedForward:
     def __call__(self, hidden_states, *args, **kwargs):
         adapter = self.adapter
         net = adapter.network_ref()
-        if (args or kwargs or hidden_states.ndim != 3 or not torch.is_grad_enabled()
+        if (args or kwargs or hidden_states.ndim != 3 or not anima_training_forward()
                 or not adapter.training or not _active(net, hidden_states.size(0))
                 or self.output.weight.requires_grad or hidden_states.dtype != self.output.weight.dtype):
             return self.original(hidden_states, *args, **kwargs)

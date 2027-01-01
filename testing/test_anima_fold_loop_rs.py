@@ -277,6 +277,21 @@ class ReducedAdapterTest(unittest.TestCase):
             with f.for_step(8):
                 AnimaModel.get_noise_prediction(sd, x, times, text)
             self.assertEqual(calls, [35, 35])
+            # Exercise actual Diffusers checkpoint dispatch for both Route and
+            # the dense tail, with the original blocks restored before backward.
+            sd.training_loop = active("range", 1, 24, 4, random_depth=True, backprop_passes=2)
+            rng = sd.training_loop.depth_rng = Mock()
+            rng.randint.side_effect = (4, 4, 1)
+            for step, lengths in ((4, [3] * 4), (9, [35] * 4), (5, [3])):
+                calls.clear()
+                with f.for_step(step):
+                    y = AnimaModel.get_noise_prediction(sd, x, times, text)
+                self.assertEqual(calls, lengths)
+                grads = torch.autograd.grad(y.float().square().mean(), tuple(net.unet_loras.parameters()))
+                self.assertTrue(all(torch.isfinite(g).all() for g in grads))
+                self.assertTrue(any(g.count_nonzero() for g in grads))
+            self.assertEqual(rng.randint.call_count, 3)
+            self.assertEqual(sd.training_loop.truncated_rows, 2)
 
     def test_fold_route_loop_and_all_rs_projections_on_frozen_cosmos(self):
         # Every layout uses real ai-toolkit network creation and 28 small,
@@ -308,22 +323,33 @@ class ReducedAdapterTest(unittest.TestCase):
         opts = options(rs_memory=True, rs_replay=True, rs_norm=True, rs_lora=True)
         f = TokenFolding(m, opts, 10, lambda _: None)
 
-        def run(mode, style):
+        def run(mode, style, depth):
             f.mode = mode
             step = 4 if mode == "fold" else 8
             if net.topk_lora is not None:
                 net.set_topk_progress(step, 10)
-            loop = active("layer") if style == "layer" else active("range", 1, 5, strength=.67)
+            depth_args = dict(passes=4, min_passes=1, random_depth=True, backprop_passes=2) if depth else {}
+            loop = (active("layer", **depth_args) if style == "layer"
+                    else active("range", 1, 5, strength=.67, **depth_args))
+            if depth:
+                loop.depth_rng = Mock()
+                loop.depth_rng.randint.return_value = 4
+            times = [925, 950 if depth == "all" else 100]
             x = args[0]
-            with f.for_step(step), loop.scope(m, torch.tensor([925, 100]), 2), f.for_prediction(m, latent):
+            with f.for_step(step), loop.scope(m, torch.tensor(times), 2), f.for_prediction(m, latent):
                 for block in m.transformer_blocks:
                     x = m._gradient_checkpointing_func(block, x, *args[1:])
             self.assertEqual(tuple(m.transformer_blocks), raw)
-            return x, *torch.autograd.grad(x, (args[0], *net.parameters()), dy)
+            gradients = torch.autograd.grad(x, (args[0], *net.parameters()), dy, allow_unused=depth == "all")
+            if depth:
+                loop.depth_rng.randint.assert_called_once_with(1, 4)
+                self.assertEqual(loop.truncated_rows, 2 if depth == "all" else 1)
+            return x, *gradients
 
         f.direct = True
-        reference = {(mode, style): run(mode, style)
-                     for mode in ("fold", "route") for style in ("layer", "range")}
+        reference = {(mode, style, depth): run(mode, style, depth)
+                     for mode in ("fold", "route") for style in ("layer", "range")
+                     for depth in (None, "mixed", "all")}
         f.direct = False
         train = NS(gradient_checkpointing=True, gradient_accumulation_steps=2)
         config = NS(compile=True, block_compile=True, compile_dynamic=True)
@@ -343,14 +369,16 @@ class ReducedAdapterTest(unittest.TestCase):
             self.assertEqual(plan.warmup, 2)
         plan.warmed = True
         with simulated_memory(plan, 4650):
-            for (mode, style), expected in reference.items():
-                with self.subTest(mode=mode, style=style):
+            for (mode, style, depth), expected in reference.items():
+                with self.subTest(mode=mode, style=style, depth=depth):
                     selective.reset_mock()
-                    result = run(mode, style)
+                    result = run(mode, style, depth)
                     self.assertTrue(plan.bypass and plan.cached, logs)
                     self.assertTrue(plan.bypass.isdisjoint(plan.cached))
                     self.assertEqual(selective.call_count, len(plan.cached))
                     self.assertIn("loop_extra=", logs[-1])
                     self.assertIn("reduced_tokens=", logs[-1])
+                    if depth:
+                        self.assertIn("forward_only=", logs[-1])
                     torch.testing.assert_close(result, expected, rtol=0, atol=0)
         self.assertEqual(keys, (list(m.state_dict()), list(net.state_dict())))

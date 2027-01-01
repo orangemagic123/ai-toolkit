@@ -4,6 +4,8 @@
 
 ## GUI 설정
 
+통과 횟수를 무작위로 고르거나 마지막 몇 회만 역전파하려면 [Random Loop Depth와 Truncated Backpropagation 안내](./anima-loop-depth-ko.md)를 참고한다. 두 옵션은 기본값이 꺼짐이며 아래 기존 설정을 그대로 사용할 수 있다.
+
 1. 모델은 **Anima**를 선택한다. **Target Type**에서 **LoRA**나 **LoKr**를 선택한다. **Use DoRA**를 켜면 각각 DoRA 단독과 LoKr + DoRA를 학습한다. TopKLoRA는 **TopKLoRA**를 선택하거나 **LoKr + TopKLoRA**에서 **Use DoRA · LoKr**를 켠다. BF16 학습과 고정된 본체·텍스트 인코더를 사용한다.
 2. 상위 **Attention Backend**를 **Native / PyTorch SDPA**로 설정한다. **Compile Model**과 **Gradient Checkpointing**을 켜고 처음에는 100%로 둔다. Transformer 양자화, Low VRAM, Layer Offloading은 끈다.
 3. **Anima Loop Training · 루프 학습**을 켠다. 기존 작업에서는 반복 방식, 구간과 확률을 유지한다. 새 예시는 **C 혼합 · 50%**로, 지정한 시간 구간에 해당하는 예측에만 50% 확률로 루프를 적용한다. **학습 중 샘플에도 루프 적용**은 별도 설정이다.
