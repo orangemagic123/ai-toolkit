@@ -8,7 +8,7 @@ from torch.nn import functional as F
 
 from toolkit.models.lokr import LokrModule
 from ..optimizations import _dense_linear
-from .adapters import CompactFeedForward, _gelu_weight_grad
+from .adapters import _gelu_weight_grad, install_compact_mlp
 
 
 def _direction(base, left, right, scale, multiplier):
@@ -142,12 +142,8 @@ def install_lokr(transformer, layers, log, device=None):
         if qualified[layout] is not None:
             adapter._anima_rs_row_precision = qualified[layout]
             fused += 1
-    mlps = 0
-    for block in transformer.transformer_blocks:
-        forward = CompactFeedForward.create(block.ff)
-        if forward is not None:
-            block.ff.forward = forward.__call__
-            mlps += 1
+    mlps, routed = install_compact_mlp(transformer, device, log)
     log(f"[Anima RS] Compact LoKr+DoRA Linear={count}/{len(layers)}, "
-        f"MLP={mlps}/{len(transformer.transformer_blocks)}, Triton gradients={fused}")
+        f"MLP={mlps}/{len(transformer.transformer_blocks)}, Triton gradients={fused}"
+        + (f", Triton TopKLoRA projections={routed}" if routed else ""))
     return mlps == len(transformer.transformer_blocks)

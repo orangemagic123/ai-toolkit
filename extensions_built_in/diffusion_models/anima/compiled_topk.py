@@ -3,18 +3,19 @@ import torch
 
 
 @torch.library.custom_op("aitk_anima::hard_topk_mask", mutates_args=())
-def hard_topk_mask(scores: torch.Tensor, host_k: torch.Tensor) -> torch.Tensor:
+def hard_topk_mask(scores: torch.Tensor, host_k: torch.Tensor, compact: bool = False) -> torch.Tensor:
     # The scheduler owns this CPU scalar. No readback from the training GPU.
     k = int(host_k.item())
+    dtype = torch.bool if compact else scores.dtype
     if k == scores.shape[-1]:
-        return torch.ones_like(scores)
+        return torch.ones_like(scores, dtype=dtype)
     indices = torch.topk(scores, k, dim=-1, sorted=False).indices
-    return torch.zeros_like(scores).scatter_(-1, indices, 1.)
+    return torch.zeros_like(scores, dtype=dtype).scatter_(-1, indices, 1.)
 
 
 @hard_topk_mask.register_fake
-def _fake_mask(scores, host_k):
-    return torch.empty_like(scores)
+def _fake_mask(scores, host_k, compact=False):
+    return torch.empty_like(scores, dtype=torch.bool if compact else scores.dtype)
 
 
 class ScheduledTopK:

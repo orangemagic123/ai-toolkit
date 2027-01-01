@@ -70,10 +70,12 @@ const AnimaLoop = loadModule('../ui/src/app/jobs/new/AnimaLoop.tsx', {
   '@/components/Card': 'section', '@/utils/animaLoop': animaLoop,
 }).default;
 const acceleration = loadModule('../ui/src/utils/animaOptimizations.ts', { './animaLoop': animaLoop });
+const topk = loadModule('../ui/src/utils/topkLora.ts', { '@/utils/animaLoop': animaLoop });
 const AnimaOptimizations = loadModule('../ui/src/app/jobs/new/AnimaOptimizations.tsx', {
   '@/components/Card': 'section',
   '@/utils/animaLoop': animaLoop,
   '@/utils/animaOptimizations': acceleration,
+  '@/utils/topkLora': topk,
 }).default;
 const proc = clone(defaultJobConfig.config.process[0]);
 const accelForm = () => AnimaOptimizations({
@@ -195,7 +197,15 @@ rsProc.model.compile_dynamic = false;
 assert.ok(rsText('셀프 어텐션 재사용을 건너뜁니다'));
 rsProc.model = originalModel;
 rsProc.network.topk_lora = { rank: 4 };
+assert.equal(skipWarning(), false);
+assert.ok(rsText('LoKr + DoRA + TopKLoRA'));
+assert.ok(rsText('Rank 4 · K 4 · STE'));
+assert.ok(rsText('모든 특징을 통과'));
+rsProc.network.use_dora = false;
 assert.equal(skipWarning(), true);
+assert.equal(rsAll(), undefined);
+assert.ok(rsText('Use DoRA · LoKr'));
+rsProc.network.use_dora = true;
 delete rsProc.network.topk_lora;
 const loopForm = () => AnimaLoop({
   processConfig: rsProc, onChange: cfg => { rsProc.train.anima_loop = clone(cfg); },
@@ -230,15 +240,54 @@ assert.equal(skipWarning(), false);
 assert.ok(rsAll());
 rsProc.network = clone(noLoop.network);
 rsProc.network.topk_lora = { rank: 4 };
-assert.equal(skipWarning(), true);
-assert.equal(rsAll(), undefined);
-delete rsProc.network.topk_lora;
+assert.equal(skipWarning(), false);
+assert.ok(rsAll());
+for (const mode of ['topklora', 'topk_hybrid']) {
+  rsProc.network = topk.topkTargetChange(clone(restored.network), mode);
+  assert.equal(topk.topkError(rsProc), null);
+  assert.equal(rsProc.network.use_dora, mode === 'topk_hybrid');
+  assert.equal(skipWarning(), false);
+  assert.ok(rsText('28 → 36회') && rsText('RS 4/4 선택'));
+  assert.ok(rsText('Cross-Attention · V') && rsText('Rank 128 · K 64 → 16 · STE'));
+  assert.ok(rsText('softmax'));
+  assert.ok(rsText(mode === 'topklora' ? 'TopKLoRA 중간값 절약' : 'TopKLoRA 및 LoKr + DoRA 중간값 절약'));
+  Object.assign(rsProc.network.topk_lora, { gradient: 'hard', rank: 512, k: 8, k_start: 8 });
+  Object.assign(rsProc.train.anima_loop, { mode: 'range', first_block: 0, last_block: 3, passes: 4 });
+  assert.ok(rsText('28 → 40회') && rsText('Rank 512 · K 8 · Hard') && rsText('불리언 마스크'));
+  assert.ok(!rsText('Rank 128을 넘는 MLP'));
+  rsProc.network.topk_lora.target = 'attn_mlp';
+  assert.ok(rsText('Rank 128을 넘는 MLP'));
+  rsProc.network.topk_lora.rank = 128;
+  assert.ok(rsText('MLP의 두 투영'));
+  rsProc.network.topk_lora.rank = 512;
+  const previous = clone(rsProc);
+  rsAll().onClick();
+  assert.ok(rsText('RS 0/4 선택'));
+  rsAll().onClick();
+  assert.deepEqual(clone(rsProc), previous);
+  assert.deepEqual(clone(migrateJobConfig(clone(savedJob)).config.process[0]), previous);
+  rsProc.network.topk_lora.k = 513;
+  assert.ok(skipWarning());
+  assert.equal(rsAll(), undefined);
+  rsProc.train.anima_loop = { enabled: true };
+}
+rsProc.network = { type: 'topklora' };
+assert.ok(rsAll() && rsText('Rank 128 · K 64 → 16 · STE'));
+const stepSettings = clone(rsProc.train);
+Object.assign(rsProc.train, { train_duration_unit: 'steps', steps: 1 });
+assert.ok(rsText('Rank 128 · K 16 · STE'));
+rsProc.train.train_duration_unit = 'epochs';
+assert.ok(rsText('Rank 128 · K 64 → 16 · STE'));
+rsProc.train = stepSettings;
+rsProc.network.use_dora = true;
+assert.ok(skipWarning());
+rsProc.network = clone(noLoop.network);
 loopForm().props.onToggle(false);
 assert.equal(foldOption('fold').disabled, false);
 assert.ok(!rsText('28 → 36회'));
 delete rsProc.train.anima_loop;
 assert.deepEqual(clone(rsProc), noLoop);
-console.log('Anima Loop + RS UI: LoRA, LoKr + DoRA, presets, call count, toggles and round-trip passed');
+console.log('Anima Loop + RS UI: LoRA, LoKr + DoRA, standalone and hybrid TopKLoRA, toggles and round-trip passed');
 rsProc.network.type = 'lora';
 assert.equal(skipWarning(), true, 'LoRA + DoRA retains the original path');
 rsProc.network = clone(restored.network);

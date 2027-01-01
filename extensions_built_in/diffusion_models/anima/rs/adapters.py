@@ -7,12 +7,12 @@ from torch.nn import functional as F
 from diffusers.models.activations import GELU
 from diffusers.models.attention import FeedForward
 
-from toolkit.lora_special import LoRAModule
+from toolkit.lora_special import LoRAModule, TopKLoRAModule
 from ..optimizations import _projection_adapter
 
 
-def _plain(adapter):
-    if (type(adapter) is not LoRAModule or adapter.full_rank or adapter.nora_mode == "continuous"
+def _plain(adapter, kind=LoRAModule):
+    if (type(adapter) is not kind or adapter.full_rank or adapter.nora_mode == "continuous"
             or adapter.org_module[0]._backward_hooks or adapter._runtime_scale.requires_grad
             or adapter.dropout or adapter.rank_dropout or adapter.module_dropout
             or hasattr(adapter, "scalar") or getattr(adapter, "lora_mid", None) is not None):
@@ -35,6 +35,46 @@ def _gelu_weight_grad(dh: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
 @_gelu_weight_grad.register_fake
 def _gelu_weight_grad_fake(dh, x):
     return dh.new_empty((dh.shape[1], x.shape[-1]))
+
+
+class _ExpandRouted(torch.autograd.Function):
+    """Fuse only the expansion. Autograd must pass dh through the Top-K gate."""
+    @staticmethod
+    def forward(ctx, base, h, up, scale, strength):
+        from .projection import expand
+        ctx.save_for_backward(h, up, scale, strength)
+        return expand(base, h, up, scale, strength)
+
+    @staticmethod
+    def backward(ctx, grad):
+        h, up, scale, strength = ctx.saved_tensors
+        dz = ((grad * strength) * scale).flatten(0, 1)
+        return grad, (dz @ up).view_as(h), dz.t() @ h.flatten(0, 1), None, None
+
+
+class _GeluDown(torch.autograd.Function):
+    """Keep Top-K routing outside this projection, including its STE derivative."""
+    @staticmethod
+    def forward(ctx, x, weight, down, fused):
+        ctx.fused = fused
+        ctx.save_for_backward(x, weight, down)
+        act = F.gelu(x)
+        return F.linear(act, weight), F.linear(act, down)
+
+    @staticmethod
+    def backward(ctx, grad, dh):
+        x, weight, down = ctx.saved_tensors
+        ddown = _gelu_weight_grad(dh.flatten(0, 1), x)
+        dx = None
+        if ctx.needs_input_grad[0]:
+            dx = grad @ weight
+            if ctx.fused:
+                from .projection import expand
+                dx = expand(dx, dh.contiguous(), down, None, None)
+            else:
+                dx = dx + dh @ down
+            dx = torch.ops.aten.gelu_backward.default(dx, x)
+        return dx, None, ddown, None
 
 
 class _Projection(torch.autograd.Function):
@@ -103,7 +143,14 @@ class CompactFeedForward:
         if getattr(adapter, "_anima_rs_dora", None) is not None:
             return cls(ff, adapter)
         adapter = _projection_adapter(output)
+        if getattr(adapter, "_anima_rs_topk", None) is not None and _plain(adapter, TopKLoRAModule):
+            return cls(ff, adapter)
         return cls(ff, adapter) if _plain(adapter) else None
+
+    def _can_fuse(self, x):
+        return (self.first is not None and self.first.training and not self.project.weight.requires_grad
+                and self.first._runtime_scale.device == x.device and x.is_cuda and x.dtype == torch.bfloat16
+                and 0 < x.numel() < 2**28)
 
     def __call__(self, hidden_states, *args, **kwargs):
         adapter = self.adapter
@@ -115,13 +162,26 @@ class CompactFeedForward:
         compact = getattr(adapter, "_anima_rs_dora", None)
         if compact is not None:
             return compact(adapter, self.project(hidden_states), gelu=True)
+        fused = self._can_fuse(hidden_states)
+        strength = net.torch_multiplier.to(hidden_states).reshape(-1, 1, 1).contiguous()
+        gate = getattr(adapter, "_anima_rs_topk", None)
+        if gate is not None:
+            if fused:
+                h = F.linear(hidden_states, self.first.lora_down.weight.to(hidden_states.dtype))
+                z = _ExpandRouted.apply(
+                    F.linear(hidden_states, self.project.weight), gate(h, net).contiguous(),
+                    self.first.lora_up.weight.to(hidden_states.dtype).contiguous(),
+                    self.first._runtime_scale, strength,
+                )
+            else:
+                z = self.project(hidden_states)
+            base, down = _GeluDown.apply(
+                z, self.output.weight, adapter.lora_down.weight.to(z.dtype).contiguous(), fused,
+            )
+            delta = F.linear(gate(down, net), adapter.lora_up.weight.to(z.dtype))
+            return base + (delta * adapter._runtime_scale) * strength.to(delta)
         # Only the two width-8192 products warrant a separate Triton dispatch.
         # Narrow products remain native PyTorch operations.
-        fused = (self.first is not None and self.first.training and not self.project.weight.requires_grad
-                 and self.first._runtime_scale.device == hidden_states.device
-                 and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16
-                 and 0 < hidden_states.numel() < 2**28)
-        strength = net.torch_multiplier.to(hidden_states).reshape(-1, 1, 1).contiguous()
         if fused:
             z = _Projection.apply(
                 hidden_states, self.project.weight, self.first.lora_down.weight.to(hidden_states.dtype),
@@ -138,9 +198,15 @@ class CompactFeedForward:
 
 
 def _enable_projection(forward, device, qualified, log):
-    first = _projection_adapter(forward.project)
     second = forward.adapter
-    if (not _plain(first) or first.network_ref() is not second.network_ref()
+    kind = type(second)
+    if kind not in (LoRAModule, TopKLoRAModule):
+        return
+    first = _projection_adapter(forward.project)
+    if kind is TopKLoRAModule and (getattr(first, "_anima_rs_topk", None) is None
+                                   or first._anima_rs_topk is not second._anima_rs_topk):
+        return
+    if (not _plain(first, kind) or not _plain(second, kind) or first.network_ref() is not second.network_ref()
             or first.lora_dim != second.lora_dim or not 1 <= first.lora_dim <= 128
             or forward.project.weight.shape != (8192, 2048) or forward.output.weight.shape != (2048, 8192)
             or forward.project.weight.dtype != torch.bfloat16 or forward.output.weight.dtype != torch.bfloat16
@@ -153,16 +219,16 @@ def _enable_projection(forward, device, qualified, log):
             preflight(device, rank)
         except Exception as exc:
             qualified[rank] = False
-            log(f"[Anima RS] Using PyTorch LoRA products at rank {rank}: {str(exc)[:180]}")
+            name = "TopKLoRA" if kind is TopKLoRAModule else "LoRA"
+            log(f"[Anima RS] Using PyTorch {name} products at rank {rank}: {str(exc)[:180]}")
         else:
             qualified[rank] = True
     if qualified[rank]:
         forward.first = first
 
 
-def install_adapters(transformer, log, device=None):
-    count = 0
-    fused = 0
+def install_compact_mlp(transformer, device, log):
+    count = fused = 0
     qualified = {}
     for block in transformer.transformer_blocks:
         forward = CompactFeedForward.create(block.ff)
@@ -174,6 +240,11 @@ def install_adapters(transformer, log, device=None):
             # method lets all blocks with the same layout share one graph.
             block.ff.forward = forward.__call__
             count += 1
+    return count, fused
+
+
+def install_adapters(transformer, log, device=None):
+    count, fused = install_compact_mlp(transformer, device, log)
     log(f"[Anima RS] Compact LoRA MLP={count}/{len(transformer.transformer_blocks)}, "
         f"Triton projections={fused}")
     return count == len(transformer.transformer_blocks)

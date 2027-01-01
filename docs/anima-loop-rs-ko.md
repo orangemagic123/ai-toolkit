@@ -1,10 +1,10 @@
 # Anima Loop에서 RS 4종 사용하기
 
-28블록 Anima Base에서 **일반 LoRA와 LoKr + DoRA**를 지원한다. `Layer · 블록별`과 `Range · 구간 전체` 모두 사용할 수 있다. [LoKr + DoRA용 예시 YAML](../config/examples/train_lokr_dora_anima_loop_rs_vast.yaml)은 새 작업용이다.
+28블록 Anima Base에서 일반 LoRA, LoKr + DoRA, [TopKLoRA 단독과 LoKr + DoRA + TopKLoRA 혼합](./anima-topk-rs-ko.md)을 지원한다. `Layer · 블록별`과 `Range · 구간 전체` 모두 사용할 수 있다. [LoKr + DoRA용 예시 YAML](../config/examples/train_lokr_dora_anima_loop_rs_vast.yaml)은 새 작업용이다.
 
 ## GUI 설정
 
-1. 모델은 **Anima**를 선택한다. **Target Type**에서 **LoKr**를 선택하고 **Use DoRA**를 켜거나, 일반 **LoRA**를 선택한다. BF16 학습과 고정된 본체·텍스트 인코더를 사용한다.
+1. 모델은 **Anima**를 선택한다. **Target Type**에서 **LoKr**를 선택하고 **Use DoRA**를 켜거나, 일반 **LoRA**를 선택한다. TopKLoRA는 **TopKLoRA**를 선택하거나 **LoKr + TopKLoRA**에서 **Use DoRA · LoKr**를 켠다. BF16 학습과 고정된 본체·텍스트 인코더를 사용한다.
 2. 상위 **Attention Backend**를 **Native / PyTorch SDPA**로 설정한다. **Compile Model**과 **Gradient Checkpointing**을 켜고 처음에는 100%로 둔다. Transformer 양자화, Low VRAM, Layer Offloading은 끈다.
 3. **Anima Loop Training · 루프 학습**을 켠다. 기존 작업에서는 반복 방식, 구간과 확률을 유지한다. 새 예시는 **C 혼합 · 50%**로, 지정한 시간 구간에 해당하는 예측에만 50% 확률로 루프를 적용한다. **학습 중 샘플에도 루프 적용**은 별도 설정이다.
 4. **Anima · 학습 가속**을 켠다. DiT 어텐션은 **자동**, 이미지 토큰 길이 동적 처리는 **켜기**로 설정한다. Full LoKr + DoRA라면 전용 연산 최적화도 켠다. **이미지 토큰 축소**는 **끄기 · 전체 토큰**으로 둔다. Fold와 Route는 루프와 동시에 사용할 수 없다.
@@ -23,7 +23,7 @@
 | 루프 적용 | `[Anima Loop]`의 `looped`는 반복된 이미지 수다. 같은 배치에서 일부 이미지만 대상이어도 반복 계산은 전체 배치로 실행하고 대상 행에만 결과를 적용한다. |
 | VRAM 자동 조절 | 워밍업 뒤 `[Anima RS]`의 `direct`, `checkpoint`는 실제 블록 호출 수 기준이다. C 설정에서 10~17번을 한 번 더 통과하면 28회에서 36회가 되고 `loop_extra=8`이 표시된다. 반복이 없는 배치는 28회로 계산한다. 계획이 바뀔 때만 로그를 남긴다. |
 | 셀프 어텐션 재사용 | `cache_self`는 재사용을 계획한 호출 수다. 첫 실행 성공 시 `Compiled selective self-attention checkpoint active`가 표시된다. 같은 블록도 호출마다 입력이 달라 결과를 따로 보관한다. |
-| 어댑터 중간값 절약 | `Compact LoKr+DoRA Linear` 또는 `Compact LoRA MLP`로 대상 레이어 수를 확인한다. Full LoKr에서 `Triton gradients=0`이어도 지원하는 레이어는 PyTorch로 복원할 수 있다. |
+| 어댑터 중간값 절약 | `Compact TopKLoRA gates`, `Compact LoKr+DoRA Linear` 또는 `Compact LoRA MLP`로 대상 레이어 수를 확인한다. Full LoKr에서 `Triton gradients=0`이어도 지원하는 레이어는 PyTorch로 복원할 수 있다. |
 | Q/K 정규화와 RoPE 통합 | `Verified Triton Q/K`는 GPU에서 사전 검사를 통과했다는 의미다. 검사 실패 시 기존 연산을 유지한다. |
 
 자동 조절은 Flash 또는 cuDNN SDPA가 필요하다. 선택적 재사용에는 기본 모드의 동적 블록 컴파일, 어댑터 드롭아웃 0, 마스크 없는 이미지 토큰 1,024개 이상, 이미지보다 짧은 텍스트가 필요하다. 모든 호출을 바로 계산하거나 여유 메모리가 부족하면 `cache_self=0`일 수 있다.
