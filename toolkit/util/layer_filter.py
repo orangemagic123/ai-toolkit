@@ -22,11 +22,26 @@ _NORM = {"norm", "norm1", "norm2", "norm3", "norm1_context", "norm_out"}
 _CONTEXT_PROJECTIONS = {"add_q_proj", "add_k_proj", "add_v_proj", "to_add_out", "to_added_kv"}
 
 
-def layer_groups(name: str, *, sd3=False, lumina2=False) -> set[str]:
+def layer_groups(name: str, *, sd3=False, lumina2=False, arch=None) -> set[str]:
     # Match entire components. In particular, adaln_modulation_self_attn
     # is a modulation layer, and an embedder's internal MLP is not a block FFN.
     path = name.lower().split(".")
     parts = set(path)
+    if arch == "krea2":
+        if parts & {"txtfusion", "txtmlp", "tmlp", "first", "last"}:
+            return {"io_embedders"}
+        if parts & {"mod", "tproj"}:
+            return {"adaln"}
+    if arch == "moss_image":
+        if parts & {"video_embedder", "final_linear_video", "final_norm_video"}:
+            return {"io_embedders"}
+        if parts & {"shared_block_modulation", "video_head_modulation"}:
+            return {"adaln"}
+        if "layers" in parts and "proj" in parts:
+            if path[-1] in {"qkv", "o"}:
+                return {"self_attn"}
+            if path[-1] in {"ffn_up_gate", "ffn_down"}:
+                return {"mlp"}
     groups = set()
     norm_linear = len(path) >= 2 and path[-2] in _NORM and path[-1] in {"linear", "linear_1", "linear_2"}
     if lumina2 and path[-2:] == ["norm_out", "linear_2"]:
@@ -58,7 +73,7 @@ def layer_groups(name: str, *, sd3=False, lumina2=False) -> set[str]:
 
 class LayerFilter:
     def __init__(self, exclude_layer_groups: Optional[Iterable[str]], ignore_if_contains, base_model,
-                 *, sd3=False, lumina2=False):
+                 *, sd3=False, lumina2=False, arch=None):
         if isinstance(exclude_layer_groups, str):
             raise ValueError("exclude_layer_groups must be a list of layer group names")
         self.groups = set(exclude_layer_groups or ())
@@ -71,11 +86,13 @@ class LayerFilter:
         self.convert = getattr(base_model, "_convert_diffusers_lora_key_to_comfy", None)
         self.comfy_prefix = getattr(base_model, "lora_keys_use_comfy_prefix", False)
         self.sd3 = sd3
+        # Existing non-TopK checkpoints must retain their original layer set.
+        self.arch = arch
         self.lumina2 = lumina2
         self.excluded = 0
 
     def excludes(self, name: str) -> bool:
-        if self.groups and self.groups & layer_groups(name, sd3=self.sd3, lumina2=self.lumina2):
+        if self.groups and self.groups & layer_groups(name, sd3=self.sd3, lumina2=self.lumina2, arch=self.arch):
             self.excluded += 1
             return True
         if self.substrings:

@@ -2,7 +2,8 @@
 
 import Card from '@/components/Card';
 import type { ProcessConfig, TopKLoRAConfig } from '@/types';
-import { defaultTopK, resolveTopK, topkError, topkStop, topkTargets } from '@/utils/topkLora';
+import { defaultTopK, resolveTopK, topkError, topkStop, targetsFor } from '@/utils/topkLora';
+import { jointFamily } from '@/utils/animaLoop';
 
 const box =
   'mt-1 block h-9 w-full min-w-0 rounded border border-gray-700 bg-gray-950 px-2 text-sm text-gray-100 focus:border-blue-500 focus:ring-1 focus:ring-blue-500';
@@ -52,6 +53,8 @@ export default function TopKLoRA({ processConfig: proc, onChange }: Props) {
   const update = (patch: Partial<TopKLoRAConfig>) => onChange({ ...cfg, ...patch });
   const issue = topkError(proc);
   const hybrid = proc.network?.type === 'lokr';
+  const family = jointFamily(proc.model.arch);
+  const topkTargets = targetsFor(proc.model.arch);
   const epochs = proc.train.train_duration_unit === 'epochs';
   const duration = Math.round(cfg.anneal_fraction * 1000000) / 10000;
   const stop = topkStop(cfg, epochs ? 1000000 : proc.train.steps);
@@ -60,12 +63,15 @@ export default function TopKLoRA({ processConfig: proc, onChange }: Props) {
   const share = stop ? (epochs ? cfg.anneal_fraction : stop / proc.train.steps) : 0;
   const w = proc.network?.network_kwargs;
   const estimate =
-    proc.model.arch === 'anima' &&
+    (proc.model.arch === 'anima' || !!family) &&
     (cfg.target === 'cross_v' || cfg.target === 'cross_kv') &&
     !w?.ignore_if_contains?.length &&
     !(w && typeof w === 'object' && 'only_if_contains' in w);
-  const count = cfg.target === 'cross_kv' ? 56 : 28;
-  const sizeMiB = (count * (1024 + 2048) * cfg.rank * 2) / (1024 * 1024);
+  const kv = cfg.target === 'cross_kv';
+  // MOSS shares one down projection. Only the trainable output rows are stored.
+  const count = family === 'moss_image' ? 42 : kv ? 56 : 28;
+  const width = family === 'moss_image' ? (kv ? 3 : 2) * 3072 : family === 'krea2' ? 6144 + 1536 : 1024 + 2048;
+  const sizeMiB = (count * width * cfg.rank * 2) / (1024 * 1024);
   const preset = (fixed: boolean) =>
     onChange({ ...defaultTopK, ...(fixed ? { k_start: 16, anneal_fraction: 0 } : {}) });
   const calc = (x: number) => {
@@ -113,6 +119,10 @@ export default function TopKLoRA({ processConfig: proc, onChange }: Props) {
               (proc.network?.use_dora ? ' + DoRA' : '') +
               '를 사용합니다.'
             : '선택한 레이어에만 TopKLoRA를 적용합니다. 다른 레이어의 가중치는 고정됩니다.'}
+          {family && <p>텍스트와 이미지가 같은 어텐션을 사용하므로 선택한 투영이 두 종류의 토큰에 모두 적용됩니다.</p>}
+          {family === 'moss_image' && (cfg.target === 'cross_v' || cfg.target === 'cross_kv') && (
+            <p>통합 QKV에서 {kv ? 'K와 V' : 'V'} 행만 학습합니다. 나머지 행은 혼합형에서도 고정됩니다.</p>
+          )}
         </div>
       </div>
       <div className="grid grid-cols-1 gap-x-6 gap-y-4 break-keep pb-2 pt-1 md:grid-cols-2 xl:grid-cols-4">

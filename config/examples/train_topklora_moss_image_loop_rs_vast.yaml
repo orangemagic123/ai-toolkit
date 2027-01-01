@@ -1,0 +1,129 @@
+---
+# MOSS-Image SFT on one NVIDIA GPU. See docs/krea2-moss-rs-ko.md.
+# New experiment. Change folder_path and name before starting.
+# TopKLoRA on the V rows of joint attention. Other weights stay frozen.
+# The anima_* keys are shared with Anima. Fold and Route change the objective.
+# Use matching image and MOSS JSON stems. For .txt use caption_format: text,
+# caption_ext: txt and caption_mode: single. Inspect cache size before scaling.
+# Check the largest bucket in both reduced and full-grid phases.
+job: extension
+config:
+  name: moss_image_loop_rs_vast_topklora
+  process:
+    - type: diffusion_trainer
+      training_folder: output
+      device: cuda:0
+      performance_log_every: 50
+      network:
+        type: topklora
+        use_dora: false
+        transformer_only: true
+        # Keep the SFT negative-branch skipped block at its base weights.
+        network_kwargs:
+          ignore_if_contains: ["layers.22."]
+        topk_lora:
+          target: cross_v
+          rank: 128
+          alpha: null
+          k_start: 64
+          k: 16
+          anneal_fraction: 0.1
+          activation: relu
+          gradient: ste
+          temperature: 1.0
+      save:
+        dtype: bf16
+        save_every: 500
+        max_step_saves_to_keep: 4
+        save_format: safetensors
+      datasets:
+        - folder_path: /workspace/datasets/moss_image
+          caption_format: moss_json
+          caption_ext: json
+          caption_mode: mixed
+          mixed_weights: {tags: 1, nl: 1, tags_nl: 0, nl_tags: 0}
+          caption_length_weights: {short: 0, medium: 1, long: 0}
+          caption_dropout_rate: 0.05
+          token_dropout_rate: 0.1
+          shuffle_caption: true
+          resolution: [768, 1024, 1536]
+          cache_latents_to_disk: true
+          num_workers: 2
+          pin_memory: true
+      train:
+        batch_size: 1
+        gradient_accumulation: 1
+        steps: 2000
+        train_unet: true
+        train_text_encoder: false
+        gradient_checkpointing: true
+        # Full checkpointing for warm-up and the fallback after an OOM.
+        gradient_checkpointing_percent: 100
+        # One uniform draw per eligible prediction after the 50% gate.
+        # Range keeps each block in the last two differentiable passes.
+        anima_loop:
+          enabled: true
+          mode: range
+          first_block: 15
+          last_block: 26
+          passes: 4             # Maximum training depth and fixed preview depth
+          random_depth: true
+          min_passes: 1         # Depth 1 skips the loop
+          backprop_passes: 2    # 0 trains through every pass
+          strength: 1
+          probability: 0.5
+          window: timestep
+          min_timestep: 820
+          max_timestep: 1000
+          apply_to_samples: false
+        anima_optimizations:
+          enabled: true
+          attention: auto
+          # Keep the original projections to avoid extra QKV weight buffers.
+          fuse_qkv: false
+          dynamic_sequence: true
+          fast_lokr: false
+          cache_conditioning: true
+          cache_batch_size: 2
+          caption_variants: 2
+          # Pick one of "fold", "route" or "off". Keep direct off for adaptive replay.
+          fold_mode: "fold"
+          fold_dense_tail: 200
+          fold_direct: false
+          rs_memory: true
+          rs_reserve_mib: 4096
+          rs_replay: true
+          # Save compact TopK masks and regenerate STE softmax in backward.
+          rs_lora: true
+          rs_norm: true
+        attention_backend: native
+        noise_scheduler: flowmatch
+        timestep_type: shift
+        optimizer: adamw
+        lr: 0.0001
+        dtype: bf16
+        skip_first_sample: true
+        disable_sampling: true
+      model:
+        name_or_path: OpenMOSS-Team/MOSS-Image-SFT
+        arch: moss_image
+        model_kwargs:
+          uncond_skip_layers: [22]
+        quantize: true
+        qtype: convrot8
+        quantize_te: true
+        qtype_te: convrot8
+        low_vram: true
+        compile: true
+        block_compile: true
+        compile_mode: default
+        compile_dynamic: true
+      sample:
+        sampler: flowmatch
+        sample_every: 500
+        width: 1024
+        height: 1024
+        guidance_scale: 3.0
+        sample_steps: 30
+        neg: ""
+        samples: []

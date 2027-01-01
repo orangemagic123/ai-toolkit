@@ -1,5 +1,8 @@
-"""Opt-in Anima training accelerations. No torch/diffusers imports at config time."""
+"""Opt-in DiT training accelerations. No torch/diffusers imports at config time."""
 from dataclasses import dataclass
+
+
+JOINT_ARCHES = ("krea2", "moss_image")
 
 
 @dataclass(frozen=True)
@@ -26,11 +29,14 @@ class AnimaOptions:
         return self.enabled and self.fold_mode != "off"
 
     @classmethod
-    def parse(cls, raw):
+    def parse(cls, raw, *, arch=None):
         if raw is None:
             return cls()
         if not isinstance(raw, dict):
             raise ValueError("train.anima_optimizations must be a mapping")
+        if arch in JOINT_ARCHES:
+            # Krea GQA packing creates a large weight buffer. MOSS is already fused.
+            raw = {"fuse_qkv": False, **raw}
         try:
             opt = cls(**raw)
         except TypeError as exc:
@@ -55,34 +61,34 @@ class AnimaOptions:
 
     def check_fold_steps(self, steps):
         if self.folding and (type(steps) is not int or self.fold_dense_tail >= steps):
-            raise ValueError(f"Anima fold_dense_tail ({self.fold_dense_tail}) must be smaller than "
+            raise ValueError(f"fold_dense_tail ({self.fold_dense_tail}) must be smaller than "
                              f"the total number of training steps ({steps})")
 
     def configure(self, model, train, network, *, arch=None):
         if not self.enabled:
             return
-        if model.arch != "anima":
-            raise ValueError("train.anima_optimizations requires Anima or Anima-2.9B")
+        if model.arch not in ("anima", *JOINT_ARCHES):
+            raise ValueError("train.anima_optimizations requires Anima, Krea 2 or MOSS-Image")
         if self.folding:
-            if (arch or model.arch) != "anima":
+            if model.arch == "anima" and (arch or model.arch) != "anima":
                 raise ValueError("Anima token reduction requires 28-block Anima Base")
             if network is None or not getattr(train, "train_unet", True):
-                raise ValueError("Anima token reduction requires a transformer adapter training job")
+                raise ValueError("Image token reduction requires a transformer adapter training job")
             loop = getattr(train, "anima_loop", None)
             if loop is not None and not isinstance(loop, dict):
                 raise ValueError("train.anima_loop must be a mapping")
             if model.compile and not model.block_compile:
-                raise ValueError("Anima token reduction requires block compilation or Compile Model off")
+                raise ValueError("Image token reduction requires block compilation or Compile Model off")
             if model.layer_offloading and getattr(model, "layer_offloading_transformer_percent", 1) > 0:
-                raise ValueError("Disable transformer layer offloading before using Anima token reduction")
+                raise ValueError("Disable transformer layer offloading before using image token reduction")
             if getattr(train, "train_duration_unit", "steps") != "epochs":
                 self.check_fold_steps(train.steps)
         if self.cache_conditioning:
             if (network is None or train.train_text_encoder or
                     model.model_kwargs.get("train_text_conditioner", False)):
-                raise ValueError("Anima conditioning cache requires adapter training with frozen Qwen and LLM adapter")
+                raise ValueError("Conditioning cache requires adapter training with a frozen text encoder")
             if train.short_and_long_captions or train.short_and_long_captions_encoder_split:
-                raise ValueError("Anima conditioning cache is incompatible with dual captions")
+                raise ValueError("The conditioning cache is incompatible with dual captions")
             train.cache_text_embeddings = True
 
     def prepare_dataset(self, dataset):

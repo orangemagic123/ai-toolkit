@@ -129,6 +129,77 @@ const elements = tree => {
   if (!tree || typeof tree !== 'object') return [];
   return [tree, ...elements(tree.props?.children)];
 };
+const JointTopK = loadModule('../ui/src/app/jobs/new/TopKLoRA.tsx', {
+  '@/components/Card': 'section', '@/utils/topkLora': topk, '@/utils/animaLoop': animaLoop,
+}).default;
+const jointVariants = ['krea2', 'krea2:turbo', 'krea2:o_edit', 'krea2:o_edit_turbo',
+  'moss_image', 'moss_image:base', 'moss_image:edit', 'moss_image:base_edit'];
+for (const arch of jointVariants) {
+  const moss = arch.startsWith('moss');
+  const depth = moss ? 42 : 28;
+  const job = clone(defaultJobConfig);
+  const p = job.config.process[0];
+  Object.assign(p.model, { arch, compile: true, block_compile: true, layer_offloading: false, quantize: false });
+  Object.assign(p.train, { dtype: 'bf16', train_text_encoder: false, train_unet: true, gradient_checkpointing: true });
+  p.network = topk.topkTargetChange(p.network, 'topklora');
+  assert.equal(animaLoop.animaDepth(arch), depth);
+  const loop = () => AnimaLoop({ processConfig: p, onChange: c => { p.train.anima_loop = clone(c); } });
+  const accel = () => AnimaOptimizations({
+    processConfig: p, onChange: c => { p.train.anima_optimizations = clone(c); },
+  });
+  const target = () => JointTopK({ processConfig: p, onChange: c => { p.network.topk_lora = clone(c); } });
+  assert.ok(loop().props.title.includes(moss ? 'MOSS-Image' : 'Krea 2'));
+  assert.ok(accel().props.title.includes(moss ? 'MOSS-Image' : 'Krea 2'));
+  loop().props.onToggle(true);
+  accel().props.onToggle(true);
+  const opt = () => p.train.anima_optimizations;
+  assert.equal(opt().fuse_qkv, false);
+  assert.equal(elements(accel()).some(n => String(n.props.children).includes('QKV 통합 · GQA')), !moss);
+  for (const value of ['topklora', 'topk_hybrid']) {
+    p.network = topk.topkTargetChange(p.network, value);
+    for (const mode of ['fold', 'route']) {
+      Object.assign(p.train.anima_loop, { mode: 'range', first_block: 0, last_block: depth - 1,
+        passes: 3, random_depth: true, min_passes: 1, backprop_passes: 1, apply_to_samples: true });
+      const fields = () => elements(accel());
+      fields().find(n => n.props.name === 'fold_mode').props.onChange({ target: { value: mode } });
+      const toggle = () => fields().find(n => n.props.name === 'rs_all').props.onClick();
+      if (!opt().rs_memory) toggle();
+      assert.ok(opt().rs_memory && opt().rs_replay && opt().rs_norm && opt().rs_lora);
+      assert.equal(opt().fold_mode, mode);
+      const has = text => fields().some(n => String(n.props.children).includes(text));
+      assert.ok(has(depth + ' → ' + depth + '~' + depth * 3));
+      assert.ok(has(moss ? '1/16 토큰 27~81회' : '1/16 토큰 18~54회'));
+      assert.ok(elements(target()).some(n => n.props.children === 'Joint Attention · K + V'));
+      elements(target()).find(n => n.type === 'select' && n.props.value === p.network.topk_lora.target)
+        .props.onChange({ currentTarget: { value: 'cross_kv' } });
+      assert.equal(p.network.topk_lora.target, 'cross_kv');
+      assert.equal(topk.topkError(p), null);
+      assert.equal(animaLoop.animaLoopError(p), null);
+      assert.equal(acceleration.animaOptimizationError(p), null);
+      const copy = migrateJobConfig(clone(job)).config.process[0];
+      assert.deepEqual(clone(copy.train.anima_loop), clone(p.train.anima_loop));
+      assert.deepEqual(clone(copy.train.anima_optimizations), clone(opt()));
+      assert.deepEqual(clone(copy.network.topk_lora), clone(p.network.topk_lora));
+      p.train.anima_loop.last_block++;
+      assert.ok(animaLoop.animaLoopError(p));
+      p.train.anima_loop.last_block--;
+      p.network.network_kwargs = { exclude_layer_groups: ['self_attn'] };
+      assert.ok(topk.topkError(p));
+      p.network.network_kwargs = {};
+      if (value === 'topk_hybrid') {
+        p.network.topk_lora.target = 'attn_mlp';
+        assert.match(topk.topkError(p), /LoKr/);
+        p.network.topk_lora.target = 'cross_kv';
+      }
+      toggle();
+      assert.ok(!opt().rs_memory && !opt().rs_replay && !opt().rs_norm && !opt().rs_lora);
+    }
+  }
+}
+assert.equal(animaLoop.animaDepth('krea2:unknown'), 0);
+assert.equal(animaLoop.animaDepth('moss_image:unknown'), 0);
+console.log('Krea 2 and MOSS-Image UI: eight variants, loop depth, RS, TopK targets, reduced grids and round-trip passed');
+
 // Simulate reopening a pre-RS job, selecting the switches and saving it again.
 const oldJob = clone(defaultJobConfig);
 const legacyProc = oldJob.config.process[0];
@@ -211,17 +282,71 @@ delete rsProc.network.topk_lora;
 const loopForm = () => AnimaLoop({
   processConfig: rsProc, onChange: cfg => { rsProc.train.anima_loop = clone(cfg); },
 });
+const loopField = name => {
+  const field = elements(loopForm()).find(n => n.props?.name === name);
+  if (typeof field?.type !== 'function') return field?.props;
+  return elements(field.type(field.props)).find(n => n.type === 'input')?.props;
+};
+const loopNumber = (name, valueAsNumber) => loopField(name).onChange({ currentTarget: { valueAsNumber } });
+const loopSwitch = (name, checked) => loopField(name).onChange({ target: { checked } });
 const foldOption = mode => rsFields().find(n => n.type === 'option' && n.props.value === mode)?.props;
 const noLoop = clone(rsProc);
 loopForm().props.onToggle(true);
 assert.equal(skipWarning(), false);
 assert.ok(rsText('28 → 36회'));
 assert.ok(rsText('RS 4/4 선택'));
+assert.equal(loopField('random_depth').checked, false);
+assert.equal(loopField('truncated_backprop').checked, false);
+assert.equal(loopField('min_passes'), undefined);
+assert.equal(loopField('backprop_passes'), undefined);
+loopNumber('passes', 4);
+loopSwitch('random_depth', true);
+loopSwitch('truncated_backprop', true);
+loopNumber('backprop_passes', 2);
+assert.equal(loopField('min_passes').max, 4);
+assert.equal(loopField('backprop_passes').max, 4);
+assert.ok(rsText('28 → 28~52회') && rsText('마지막 최대 2회'));
+assert.ok(elements(loopForm()).some(n => String(n.props?.children).includes('Layer는 블록마다')));
+const profile = animaLoop.loopProfile(rsProc.train.anima_loop);
+assert.equal(profile.meanExtra, 12);
+assert.equal(profile.repeatShare, .75);
+assert.deepEqual(clone(profile.breakdown(28)), [
+  { passes: 1, forwardOnly: 0, backward: 1, blocks: 28 },
+  { passes: 2, forwardOnly: 0, backward: 2, blocks: 36 },
+  { passes: 3, forwardOnly: 1, backward: 2, blocks: 44 },
+  { passes: 4, forwardOnly: 2, backward: 2, blocks: 52 },
+]);
+assert.equal(elements(loopForm()).filter(n => n.type === 'li').length, 4);
+assert.ok(elements(loopForm()).some(n => n.props?.children === '블록 호출 52회'));
+loopNumber('min_passes', 2);
+assert.equal(elements(loopForm()).filter(n => n.type === 'li').length, 3);
+assert.ok(rsText('28 → 36~52회'));
+assert.equal(animaLoop.animaLoopError(rsProc), null);
+const savedDepth = clone(rsProc.train.anima_loop);
+for (const invalid of [
+  { random_depth: 1 }, { min_passes: 0 }, { min_passes: 5 }, { min_passes: 2.1 },
+  { backprop_passes: -1 }, { backprop_passes: 5 }, { backprop_passes: 1.1 }, { backprop_passes: true },
+]) {
+  rsProc.train.anima_loop = { ...savedDepth, ...invalid };
+  assert.ok(animaLoop.animaLoopError(rsProc), JSON.stringify(invalid));
+}
+rsProc.train.anima_loop = savedDepth;
+loopSwitch('random_depth', false);
+assert.ok(rsText('28 → 52회'));
+assert.equal(loopField('backprop_passes').value, 2);
+loopSwitch('truncated_backprop', false);
+assert.equal(rsProc.train.anima_loop.backprop_passes, 0);
+assert.equal(elements(loopForm()).filter(n => n.type === 'li').length, 0);
+loopSwitch('random_depth', true);
+loopSwitch('truncated_backprop', true);
+assert.equal(loopField('min_passes').value, 2);
 assert.equal(foldOption('fold').disabled, false);
 assert.equal(foldOption('route').disabled, false);
 assert.equal(acceleration.animaOptimizationError(rsProc), null);
 elements(loopForm()).find(n => n.type === 'button' && n.props.children === 'C 혼합 · 50%').props.onClick();
 assert.equal(rsProc.train.anima_loop.probability, .5);
+assert.equal(rsProc.train.anima_loop.random_depth, false);
+assert.equal(rsProc.train.anima_loop.backprop_passes, 0);
 assert.deepEqual(rsProc.train.anima_optimizations, noLoop.train.anima_optimizations);
 Object.assign(rsProc.train.anima_loop, { mode: 'range', first_block: 0, last_block: 3, passes: 4 });
 assert.ok(rsText('28 → 40회'));
@@ -364,6 +489,17 @@ for (const network of [
       rsInput('fold_direct').onChange({ target: { checked: true } });
       assert.ok(rsText('셀프 어텐션 재사용을 건너뜁니다'));
       rsInput('fold_direct').onChange({ target: { checked: false } });
+      const beforeDepth = clone(rsProc.train.anima_loop);
+      Object.assign(rsProc.train.anima_loop, { passes: 4, random_depth: true, min_passes: 1, backprop_passes: 2 });
+      assert.equal(animaLoop.animaLoopError(rsProc), null);
+      assert.equal(acceleration.animaOptimizationError(rsProc), null);
+      assert.ok(rsText('RS 4/4 선택') && rsText('마지막 최대 2회'));
+      assert.ok(rsText(mode === 'layer' ? '1/16 토큰 18~42회' : '전체 토큰 4~10회'));
+      const reload = migrateJobConfig(YAML.parse(YAML.stringify(savedJob))).config.process[0];
+      assert.deepEqual(clone(reload.train.anima_loop), clone(rsProc.train.anima_loop));
+      assert.equal(reload.train.anima_optimizations.fold_mode, value);
+      assert.equal(reload.train.anima_optimizations.rs_replay, true);
+      rsProc.train.anima_loop = beforeDepth;
       loopForm().props.onToggle(false);
       assert.equal(foldSelect().value, value);
       loopForm().props.onToggle(true);
@@ -373,6 +509,14 @@ for (const network of [
 }
 Object.assign(rsProc, beforeCombined);
 console.log('Anima Fold/Route + Loop + all RS settings, 6 adapter layouts and serialization passed');
+const depthPath = path.join(__dirname, '../config/examples/train_topklora_anima_loop_depth_rs_vast.yaml');
+const depthProc = migrateJobConfig(YAML.parse(fs.readFileSync(depthPath, 'utf8'))).config.process[0];
+assert.equal(animaLoop.animaLoopError(depthProc), null);
+assert.equal(acceleration.animaOptimizationError(depthProc), null);
+assert.equal(topk.topkError(depthProc), null);
+assert.equal(animaLoop.loopProfile(depthProc.train.anima_loop).total(28), '28~52');
+assert.equal(depthProc.train.anima_loop.backprop_passes, 2);
+console.log('Anima random depth + truncated backpropagation, presets, estimates and YAML round trips passed');
 const examplePath = path.join(__dirname, '../config/examples/train_topklora_anima_fold_loop_rs_vast.yaml');
 const exampleJob = migrateJobConfig(YAML.parse(fs.readFileSync(examplePath, 'utf8')));
 const exampleProc = exampleJob.config.process[0];
@@ -395,6 +539,26 @@ assert.equal(imported.train.anima_optimizations.fold_dense_tail, 200);
 assert.equal(imported.train.anima_optimizations.fold_direct, false);
 assert.equal(acceleration.animaOptimizationError(imported), null);
 console.log('Vast.ai mixed-resolution example import and route export passed');
+for (const arch of ['krea2', 'moss_image']) {
+  const file = path.join(__dirname, '../config/examples/train_topklora_' + arch + '_loop_rs_vast.yaml');
+  const job = migrateJobConfig(YAML.parse(fs.readFileSync(file, 'utf8')));
+  const proc = job.config.process[0];
+  assert.equal(proc.model.arch, arch);
+  assert.equal(topk.topkError(proc), null);
+  assert.equal(animaLoop.animaLoopError(proc), null);
+  assert.equal(acceleration.animaOptimizationError(proc), null);
+  assert.deepEqual(clone(proc.datasets[0].resolution), [768, 1024, 1536]);
+  assert.ok(proc.train.anima_loop.random_depth && proc.train.anima_loop.backprop_passes === 2);
+  const form = AnimaOptimizations({ processConfig: proc, onChange: c => { proc.train.anima_optimizations = c; } });
+  assert.ok(elements(form).some(n => String(n.props.children).includes('RS 4종 끄기')));
+  assert.ok(!elements(form).some(n => String(n.props.children).includes('RS 가속은 건너뜁니다')));
+  elements(form).find(n => n.props.name === 'fold_mode').props.onChange({ target: { value: 'route' } });
+  const copy = migrateJobConfig(YAML.parse(YAML.stringify(job))).config.process[0];
+  assert.equal(copy.train.anima_optimizations.fold_mode, 'route');
+  assert.equal(topk.topkError(copy), null);
+  assert.deepEqual(clone(copy.network), clone(proc.network));
+}
+console.log('Krea 2 and MOSS-Image Vast examples imported, changed to Route and reloaded');
 for (const modify of [
   p => { p.train.train_unet = false; },
   p => { delete p.network; },

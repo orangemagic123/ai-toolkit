@@ -137,13 +137,19 @@ def _eligible(adapter):
     return type(adapter) is LokrModule and adapter._fast_linear and not adapter.weight_decompose
 
 
-def install_factorized(transformer, layers, log, device):
+def install_factorized_linears(layers):
     dora = type(layers[0]) is DoRAModule
     count = 0
     for adapter in layers:
         if _eligible(adapter):
             adapter._anima_rs_factorized = compact_dora if dora else compact_lokr
             count += 1
+    return count
+
+
+def install_factorized(transformer, layers, log, device):
+    dora = type(layers[0]) is DoRAModule
+    count = install_factorized_linears(layers)
     mlps, _ = install_compact_mlp(transformer, device, log)
     log(f"[Anima RS] Compact {'DoRA' if dora else 'LoKr'} Linear={count}/{len(layers)}, "
         f"MLP={mlps}/{len(transformer.transformer_blocks)}")

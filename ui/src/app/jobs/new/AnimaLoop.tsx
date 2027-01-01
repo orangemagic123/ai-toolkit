@@ -4,9 +4,11 @@ import Card from '@/components/Card';
 import type { AnimaLoopConfig, ProcessConfig } from '@/types';
 import {
   animaDepth,
+  jointFamily,
+  trainingLabel,
   animaLoopError,
   defaultAnimaLoop,
-  extraLoopCalls,
+  loopProfile,
   loopShare,
   loopTimesteps,
   stepIndex,
@@ -18,6 +20,7 @@ const labelClass = 'block min-w-0 text-xs text-gray-300';
 
 function Numeric({
   label,
+  name,
   value,
   set,
   min,
@@ -25,6 +28,7 @@ function Numeric({
   step = 1,
 }: {
   label: string;
+  name?: string;
   value: number;
   set: (n: number) => void;
   min: number;
@@ -36,6 +40,7 @@ function Numeric({
       {label}
       <input
         type="number"
+        name={name}
         className={inputClass}
         value={Number.isFinite(value) ? value : ''}
         required
@@ -55,14 +60,17 @@ type Props = {
 
 export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
   const depth = animaDepth(proc.model?.arch);
+  const joint = jointFamily(proc.model?.arch);
   if (!depth) return null;
   const cfg = { ...defaultAnimaLoop, ...proc.train.anima_loop };
   const update = (patch: Partial<AnimaLoopConfig>) => onChange({ ...cfg, ...patch });
   const error = animaLoopError(proc);
   const [lo, hi] = loopTimesteps(cfg);
   const custom = cfg.window === 'timestep';
-  const extra = extraLoopCalls(cfg);
-  const inactive = extra === 0;
+  const profile = loopProfile(cfg);
+  const inactive = profile.extra === 0;
+  const truncated = cfg.backprop_passes !== 0;
+  const paths = !error && (cfg.random_depth || truncated) ? profile.breakdown(depth) : [];
   const amount = loopShare(proc, lo, hi, cfg.probability);
   const stepFrom = stepIndex(cfg.start_percent, cfg.ref_steps);
   const stepTo = stepIndex(cfg.end_percent, cfg.ref_steps);
@@ -72,6 +80,8 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
     cfg.first_block === 10 &&
     cfg.last_block === 17 &&
     cfg.passes === 2 &&
+    !cfg.random_depth &&
+    !truncated &&
     cfg.strength === 1 &&
     cfg.start_percent === 0 &&
     cfg.end_percent === 0.4 &&
@@ -83,7 +93,7 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
   const percent = Math.round(cfg.probability * 1000000) / 10000;
 
   return (
-    <Card title="Anima Loop Training · 루프 학습" toggled={cfg.enabled === true} onToggle={toggle}>
+    <Card title={`${trainingLabel(proc.model.arch)} Loop Training · 루프 학습`} toggled={cfg.enabled === true} onToggle={toggle}>
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-800 pb-3">
         <div className="flex flex-wrap items-center gap-2">
           {([1, 0.5] as const).map(p => {
@@ -93,6 +103,7 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
                 type="button"
                 key={p}
                 aria-pressed={selected}
+                title="고정 2회 통과와 전체 역전파 설정으로 돌아갑니다."
                 onClick={() => preset(p)}
                 className={`rounded-md border px-3 py-1.5 text-xs font-semibold ${
                   selected
@@ -149,7 +160,8 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
         <div className="min-w-0 space-y-3">
           <div className="grid grid-cols-2 gap-3">
             <Numeric
-              label="총 통과 횟수"
+              label={cfg.random_depth ? '최대 통과 횟수' : '총 통과 횟수'}
+              name="passes"
               value={cfg.passes}
               set={passes => update({ passes })}
               min={1}
@@ -191,7 +203,7 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
                 }
               }}
             >
-              <option value="progress">추론 진행률 · Simple</option>
+              <option value="progress">{joint ? '참조 진행률 · Simple' : '추론 진행률 · Simple'}</option>
               <option value="timestep">학습 Timestep 직접 지정</option>
             </select>
           </label>
@@ -253,7 +265,9 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
                 />
               </div>
               <p className="text-xs leading-5 text-gray-400">
-                ComfyUI의 Simple 일정에서 구간을 환산합니다. 종료 지점은 제외합니다.
+                {joint
+                  ? 'Simple 기준으로 학습 Timestep 구간을 계산합니다. 모델의 실제 샘플러 일정과 다를 수 있습니다.'
+                  : 'ComfyUI의 Simple 일정에서 구간을 환산합니다. 종료 지점은 제외합니다.'}
               </p>
             </>
           )}
@@ -289,7 +303,7 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
               </div>
               {!custom && (
                 <p>
-                  추론 기준 {stepFrom + 1}~{stepTo} / {cfg.ref_steps}스텝
+                  {joint ? 'Simple 참조' : '추론 기준'} {stepFrom + 1}~{stepTo} / {cfg.ref_steps}스텝
                 </p>
               )}
               {inactive ? (
@@ -297,12 +311,12 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
               ) : (
                 <>
                   <p>
-                    적용 시 블록 호출 {depth} → {depth + extra}회
+                    {cfg.random_depth ? '추첨 시' : '적용 시'} 블록 호출 {depth} → {profile.total(depth)}회
                   </p>
                   {amount !== null && (
                     <p>
-                      전체 적용 예상 약 {(amount * 100).toFixed(1)}%<br />
-                      단일 배치 기준 평균 블록 호출 +{(((amount * extra) / depth) * 100).toFixed(1)}%
+                      실제 반복 예상 약 {(amount * profile.repeatShare * 100).toFixed(1)}%<br />
+                      배치 1 기준 평균 블록 호출 +{(((amount * profile.meanExtra) / depth) * 100).toFixed(1)}%
                     </p>
                   )}
                 </>
@@ -324,13 +338,119 @@ export default function AnimaLoop({ processConfig: proc, onChange }: Props) {
                 샘플 생성이 꺼져 있습니다. 샘플을 생성하려면 Sampling도 켜세요.
               </span>
             ) : cfg.apply_to_samples ? (
-              '샘플에는 적용 확률과 무관하게 같은 Timestep 구간을 사용합니다.'
+              `샘플은 적용 확률과 무관하게 같은 Timestep 구간에서 ${cfg.passes}회로 고정합니다.`
             ) : (
               '샘플은 일반 추론으로 생성합니다.'
             )}{' '}
-            ComfyUI에서는 루프 노드를 따로 설정하세요.
+            {joint ? '루프는 학습 가중치에 저장되지 않습니다. 편집 샘플은 반복 구간에서 참조 K/V를 다시 계산합니다.'
+              : 'ComfyUI에서는 루프 노드를 따로 설정하세요.'}
           </p>
         </div>
+      </div>
+      <div className={`grid grid-cols-1 gap-5 border-t border-gray-800 pt-3 text-sm text-gray-200 md:grid-cols-2 ${paths.length ? 'xl:grid-cols-3' : ''}`}>
+        <div className="min-w-0 space-y-2">
+          <label className="flex cursor-pointer items-center gap-2">
+            <input
+              type="checkbox"
+              name="random_depth"
+              className="accent-blue-500"
+              checked={cfg.random_depth}
+              onChange={e => update({ random_depth: e.target.checked })}
+            />
+            Random Loop Depth · 통과 횟수 무작위 선택
+          </label>
+          {cfg.random_depth && (
+            <div className="grid items-end gap-3 sm:grid-cols-[9rem_1fr]">
+              <Numeric
+                name="min_passes"
+                label="최소 통과 횟수"
+                value={cfg.min_passes}
+                set={min_passes => update({ min_passes })}
+                min={1}
+                max={cfg.passes}
+              />
+              <p className="text-xs leading-5 text-gray-400">
+                학습 적용 확률을 통과하면 최소~최대 사이에서 균등하게 뽑습니다. 같은 배치에서 선택된 이미지와 모든 반복 블록이 한 값을 공유합니다. 1회는 반복을 건너뜁니다.
+              </p>
+            </div>
+          )}
+          {cfg.random_depth && cfg.min_passes === cfg.passes && (
+            <p className="text-xs text-amber-300">최소와 최대가 같아 통과 횟수가 고정됩니다.</p>
+          )}
+        </div>
+        <div className="min-w-0 space-y-2">
+          <label className="flex cursor-pointer items-center gap-2">
+            <input
+              type="checkbox"
+              name="truncated_backprop"
+              className="accent-blue-500"
+              checked={truncated}
+              onChange={e => update({ backprop_passes: e.target.checked ? 1 : 0 })}
+            />
+            Truncated Backpropagation · 마지막 K회만 역전파
+          </label>
+          {truncated && (
+            <>
+              <div className="grid items-end gap-3 sm:grid-cols-[9rem_1fr]">
+                <Numeric
+                  name="backprop_passes"
+                  label="역전파할 통과 수 (K)"
+                  value={cfg.backprop_passes}
+                  set={backprop_passes => update({ backprop_passes })}
+                  min={1}
+                  max={cfg.passes}
+                />
+                <p className="text-xs leading-5 text-gray-400">
+                  실제 통과 횟수가 이 값 이하면 전부 역전파합니다. 더 깊게 반복할 때는 앞쪽 계산에서 기울기를 끊어 학습 신호가 달라집니다.
+                </p>
+              </div>
+              {cfg.backprop_passes === cfg.passes ? (
+                <p className="text-xs text-amber-300">현재 횟수에서는 항상 전부 역전파합니다.</p>
+              ) : cfg.mode === 'layer' && cfg.first_block < cfg.last_block ? (
+                <p className="text-xs leading-5 text-amber-300">
+                  Layer는 블록마다 기울기를 끊습니다. 앞 블록까지 함께 학습하려면 구간 전체를 반복하는 Range를 권장합니다.
+                </p>
+              ) : (
+                <p className="text-xs leading-5 text-amber-300">
+                  역전파가 끊기면 해당 이미지의 기울기가 반복 구간 앞의 블록까지 전달되지 않을 수 있습니다.
+                </p>
+              )}
+            </>
+          )}
+        </div>
+        {paths.length > 0 && (
+          <div className="min-w-0 self-start rounded-md border border-gray-700 bg-gray-950 px-3 py-2 text-xs md:col-span-2 xl:col-span-1">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold">반복 대상 이미지의 통과 순서</span>
+              <span className="flex items-center gap-1.5 text-gray-300">
+                <span className="h-2 w-3 rounded-sm border border-amber-500 bg-amber-500/20" />
+                순전파만
+                <span className="ml-1 h-2 w-3 rounded-sm bg-blue-400" />
+                역전파 포함
+              </span>
+            </div>
+            <ul className="space-y-1.5 tabular-nums" aria-live="polite">
+              {paths.map(({ passes, forwardOnly, backward, blocks }) => (
+                <li key={passes} className="flex items-center gap-3">
+                  <span className="w-7 shrink-0">{passes}회</span>
+                  <span className="flex flex-1 gap-1" aria-hidden="true">
+                    {Array.from({ length: cfg.passes }, (_, i) => (
+                      <span
+                        key={i}
+                        className={`h-2 flex-1 rounded-sm ${
+                          i >= passes ? 'bg-gray-800' : i < forwardOnly ? 'border border-amber-500 bg-amber-500/20' : 'bg-blue-400'
+                        }`}
+                      />
+                    ))}
+                  </span>
+                  <span className="sr-only">{`앞 ${forwardOnly}회는 순전파만 수행합니다.`}</span>
+                  <span className="shrink-0 text-blue-200">{`역전파 ${backward}회`}</span>
+                  <span className="w-24 shrink-0 text-right text-gray-400">{`블록 호출 ${blocks}회`}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </div>
     </Card>
   );

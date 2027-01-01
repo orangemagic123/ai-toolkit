@@ -1,11 +1,14 @@
 import type { AnimaLoopConfig, ProcessConfig } from '@/types';
 
-export const defaultAnimaLoop: AnimaLoopConfig = {
+export const defaultAnimaLoop: Required<AnimaLoopConfig> = {
   enabled: false,
   mode: 'layer',
   first_block: 10,
   last_block: 17,
   passes: 2,
+  random_depth: false,
+  min_passes: 1,
+  backprop_passes: 0,
   strength: 1,
   probability: 1,
   window: 'progress',
@@ -18,9 +21,55 @@ export const defaultAnimaLoop: AnimaLoopConfig = {
   apply_to_samples: false,
 };
 
-export const animaDepth = (arch?: string) => (arch === 'anima' ? 28 : arch === 'anima:2.9b' ? 40 : 0);
+export function jointFamily(arch?: string) {
+  if (arch && ['krea2', 'krea2:turbo', 'krea2:o_edit', 'krea2:o_edit_turbo'].includes(arch)) return 'krea2';
+  if (arch && ['moss_image', 'moss_image:base', 'moss_image:edit', 'moss_image:base_edit'].includes(arch))
+    return 'moss_image';
+  return null;
+}
+
+export const trainingLabel = (arch?: string) =>
+  jointFamily(arch) === 'krea2' ? 'Krea 2' : jointFamily(arch) === 'moss_image' ? 'MOSS-Image' : 'Anima';
+
+export const animaDepth = (arch?: string) => {
+  const family = jointFamily(arch);
+  if (family) return family === 'krea2' ? 28 : 42;
+  return arch === 'anima' ? 28 : arch === 'anima:2.9b' ? 40 : 0;
+};
+
+export const supportsReduction = (arch?: string) => arch === 'anima' || !!jointFamily(arch);
 export const extraLoopCalls = (cfg: AnimaLoopConfig) =>
   cfg.enabled && cfg.strength > 0 && cfg.probability > 0 ? (cfg.last_block - cfg.first_block + 1) * (cfg.passes - 1) : 0;
+
+// The probability gate runs before a uniform draw. Depth 1 is an ordinary prediction.
+export function loopProfile(cfg: AnimaLoopConfig) {
+  const extra = extraLoopCalls(cfg);
+  const low = cfg.random_depth ? (cfg.min_passes ?? 1) : cfg.passes;
+  const minExtra = extra ? (cfg.last_block - cfg.first_block + 1) * (low - 1) : 0;
+  const calls = (base: number, repeated: number) => {
+    const min = base + (extra ? repeated * (low - 1) : 0);
+    const max = base + (extra ? repeated * (cfg.passes - 1) : 0);
+    return min === max ? String(max) : `${min}~${max}`;
+  };
+  const breakdown = (depth: number) => {
+    if (!extra || !Number.isInteger(low) || low < 1 || !Number.isInteger(cfg.passes) || cfg.passes > 8) return [];
+    return Array.from({ length: cfg.passes - low + 1 }, (_, i) => {
+      const passes = low + i;
+      const backward = Math.min(passes, cfg.backprop_passes || passes);
+      const blocks = depth + (passes - 1) * (cfg.last_block - cfg.first_block + 1);
+      return { passes, forwardOnly: passes - backward, backward, blocks };
+    });
+  };
+  return {
+    extra,
+    meanExtra: (minExtra + extra) / 2,
+    repeatShare: !extra ? 0 : low === 1 ? (cfg.passes - 1) / cfg.passes : 1,
+    calls,
+    breakdown,
+    total: (depth: number) => calls(depth, cfg.last_block - cfg.first_block + 1),
+  };
+}
+
 export const stepIndex = (p: number, steps: number) => Math.ceil(p * steps - 1e-7);
 
 function boundary(percent: number, cfg: AnimaLoopConfig) {
@@ -64,11 +113,11 @@ export function animaLoopError(proc?: ProcessConfig): string | null {
   const cfg = { ...defaultAnimaLoop, ...raw };
   const model = proc?.model;
   const depth = animaDepth(model?.arch);
-  if (!depth) return '루프 학습은 Anima 모델에서 사용할 수 있습니다.';
+  if (!depth) return '루프 학습은 Anima, Krea 2, MOSS-Image에서 사용할 수 있습니다.';
   if (Object.keys(raw).some(k => !Object.prototype.hasOwnProperty.call(defaultAnimaLoop, k))) {
     return '지원하지 않는 루프 설정 항목이 있습니다. Advanced 설정을 확인하세요.';
   }
-  if (cfg.enabled !== true || typeof cfg.apply_to_samples !== 'boolean')
+  if (cfg.enabled !== true || typeof cfg.apply_to_samples !== 'boolean' || typeof cfg.random_depth !== 'boolean')
     return '루프 스위치에는 true 또는 false를 사용하세요.';
   if (!['layer', 'range'].includes(cfg.mode) || !['progress', 'timestep'].includes(cfg.window))
     return '반복 방식과 적용 구간을 확인하세요.';
@@ -81,6 +130,10 @@ export function animaLoopError(proc?: ProcessConfig): string | null {
   )
     return `블록 번호는 0~${depth - 1} 사이의 정수로, 시작 블록이 끝 블록보다 작거나 같아야 합니다.`;
   if (!whole(cfg.passes, 1, 8)) return '총 통과 횟수는 1~8 사이의 정수로 입력하세요.';
+  if (!whole(cfg.min_passes, 1, 8) || (cfg.random_depth && cfg.min_passes > cfg.passes))
+    return '최소 통과 횟수는 1~8 사이의 정수로, 무작위 학습 시 최대 통과 횟수 이하여야 합니다.';
+  if (!whole(cfg.backprop_passes, 0, cfg.passes))
+    return '역전파 횟수는 총 통과 횟수 이하의 정수로 입력하세요. 0이면 모든 통과에 역전파합니다.';
   if (!valid(cfg.strength, 0, 1)) return '반복 강도는 0~1 사이로 입력하세요.';
   if (!valid(cfg.probability, 0, 1)) return '학습 적용 확률은 0~100% 사이로 입력하세요.';
   if (!whole(cfg.ref_steps, 1, 1000) || !valid(cfg.shift, 0.01, 100))

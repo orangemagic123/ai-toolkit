@@ -31,7 +31,7 @@ import LayerExclusions from './LayerExclusions';
 import AnimaLoop from './AnimaLoop';
 import AnimaOptimizations from './AnimaOptimizations';
 import TopKLoRA from './TopKLoRA';
-import { animaDepth } from '@/utils/animaLoop';
+import { animaDepth, jointFamily } from '@/utils/animaLoop';
 import { topkTargetChange } from '@/utils/topkLora';
 import { captionSettingsErrors } from './captionConfig';
 
@@ -229,6 +229,7 @@ export default function SimpleJob({
   const { train, datasets, network } = jobConfig.config.process[0];
   const animaCache = train.anima_optimizations?.enabled && train.anima_optimizations.cache_conditioning;
   const supportsTopK = !!animaDepth(jobConfig.config.process[0].model?.arch);
+  const joint = !!jointFamily(jobConfig.config.process[0].model?.arch);
   const hybridTopK = networkType === 'lokr' && network?.topk_lora != null;
   const validationConfig = train.validation_config;
   const epochMode = train.train_duration_unit === 'epochs';
@@ -740,7 +741,11 @@ export default function SimpleJob({
               onChange={value => setJobConfig(value, 'config.process[0].network.transformer_only')}
               docKey="network.transformer_only"
             />
-            <LayerExclusions network={network} setJobConfig={setJobConfig} />
+            <LayerExclusions
+              network={network}
+              setJobConfig={setJobConfig}
+              joint={joint && (networkType === 'topklora' || hybridTopK)}
+            />
           </Card>
           {!disableSections.includes('slider') && (
             <Card title="Slider">
@@ -1102,7 +1107,10 @@ export default function SimpleJob({
                 )}
 
                 {!isLlmModel && animaCache && (
-                  <p className="pt-2 text-xs text-gray-400">Anima 학습 가속에서 텍스트와 LLM Adapter 최종 조건을 함께 캐시합니다.</p>
+                  <p className="pt-2 text-xs text-gray-400">
+                    {joint ? '학습 가속에서 텍스트 인코더 출력을 캐시합니다. DiT 안의 텍스트 처리층은 계속 계산합니다.'
+                      : 'Anima 학습 가속에서 텍스트와 LLM Adapter 최종 조건을 함께 캐시합니다.'}
+                  </p>
                 )}
                 {!isLlmModel && !animaCache && (
                   <FormGroup label="Text Encoder Optimizations" className="pt-2">

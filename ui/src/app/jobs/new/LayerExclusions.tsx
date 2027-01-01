@@ -14,10 +14,11 @@ const parseLayers = (text: string) => text.split(',').map(layer => layer.trim())
 
 type Props = {
   network?: NetworkConfig | null;
+  joint?: boolean;
   setJobConfig: (value: string[], key: string) => void;
 };
 
-export default function LayerExclusions({ network, setJobConfig }: Props) {
+export default function LayerExclusions({ network, setJobConfig, joint }: Props) {
   const excluded = network?.network_kwargs?.exclude_layer_groups ?? [];
   const custom = network?.network_kwargs?.ignore_if_contains ?? [];
   // Preserve trailing commas and spaces while typing, but save only actual names.
@@ -26,10 +27,10 @@ export default function LayerExclusions({ network, setJobConfig }: Props) {
 
   return (
     <FormGroup label="Exclude Layers" className="border-t border-gray-700 pt-3">
-      {groups.map(([id, label]) => (
+      {groups.filter(([id]) => !joint || id !== 'cross_attn').map(([id, label]) => (
         <Checkbox
           key={id}
-          label={label}
+          label={joint && id === 'self_attn' ? 'Joint Attention' : label}
           checked={excluded.includes(id)}
           onChange={checked => {
             const next = checked ? [...excluded, id] : excluded.filter(group => group !== id);

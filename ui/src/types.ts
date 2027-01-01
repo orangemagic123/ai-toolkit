@@ -208,6 +208,9 @@ export interface AnimaLoopConfig {
   first_block: number;
   last_block: number;
   passes: number;
+  random_depth?: boolean;
+  min_passes?: number;
+  backprop_passes?: number;
   strength: number;
   probability: number;
   window: 'progress' | 'timestep';

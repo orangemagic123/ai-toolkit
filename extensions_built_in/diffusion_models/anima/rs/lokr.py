@@ -114,7 +114,7 @@ def _eligible(adapter):
             and not (adapter.dropout or adapter.rank_dropout or adapter.module_dropout))
 
 
-def install_lokr(transformer, layers, log, device=None):
+def install_lokr_linears(layers, log, device=None):
     count = fused = 0
     kernels = None
     qualified = {}
@@ -142,6 +142,11 @@ def install_lokr(transformer, layers, log, device=None):
         if qualified[layout] is not None:
             adapter._anima_rs_row_precision = qualified[layout]
             fused += 1
+    return count, fused
+
+
+def install_lokr(transformer, layers, log, device=None):
+    count, fused = install_lokr_linears(layers, log, device)
     mlps, routed = install_compact_mlp(transformer, device, log)
     log(f"[Anima RS] Compact LoKr+DoRA Linear={count}/{len(layers)}, "
         f"MLP={mlps}/{len(transformer.transformer_blocks)}, Triton gradients={fused}"

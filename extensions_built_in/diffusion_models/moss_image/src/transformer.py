@@ -178,15 +178,28 @@ class _Block(nn.Module):
 
         y = affine(self.norm1(x), 1, 0)
         q, k, v = self.proj["qkv"](y).chunk(3, -1)
-        q = self.q_norm(q.unflatten(-1, (self.heads, -1))).flatten(2)
-        k = self.k_norm(k.unflatten(-1, (self.heads, -1))).flatten(2)
-        attn = _attention(
-            q, k, v, rope, self.heads, mask, ref_span, kv_capture, kv_cache, isolate_split
-        )
+        ops = getattr(self, "_joint_ops", None)
+        active = ops is not None and ops.active() and kv_capture is None and kv_cache is None
+        if active:
+            if ops.can_normalize(q, k, rope, torch.bfloat16):
+                q, k = ops.normalize(q, k, self.q_norm.weight, self.k_norm.weight, rope)
+            else:
+                q = _rotate(self.q_norm(q.unflatten(-1, (self.heads, -1))), rope).transpose(1, 2)
+                k = _rotate(self.k_norm(k.unflatten(-1, (self.heads, -1))), rope).transpose(1, 2)
+            v = v.unflatten(-1, (self.heads, -1)).transpose(1, 2)
+            attn = ops.attend(q.to(v.dtype), k.to(v.dtype), v, mask, split=isolate_split)
+            attn = attn.transpose(1, 2).flatten(2)
+        else:
+            q = self.q_norm(q.unflatten(-1, (self.heads, -1))).flatten(2)
+            k = self.k_norm(k.unflatten(-1, (self.heads, -1))).flatten(2)
+            attn = _attention(
+                q, k, v, rope, self.heads, mask, ref_span, kv_capture, kv_cache, isolate_split
+            )
         x = x + gate(self.proj["o"](attn), 2)
         y = affine(self.norm2(x), 4, 3)
         hidden, ffn_gate = self.proj["ffn_up_gate"](y).chunk(2, -1)
-        return x + gate(self.proj["ffn_down"](_situ(hidden, ffn_gate)), 5)
+        activation = ops.gate(hidden, ffn_gate, True) if active and ops.compact else _situ(hidden, ffn_gate)
+        return x + gate(self.proj["ffn_down"](activation), 5)
 
 
 class MossImageTransformer(nn.Module, OstrisModelMixin):
@@ -371,6 +384,7 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
         ref_latents: Optional[List[List[torch.Tensor]]] = None,  # per-sample (C, h, w)
         isolate_refs: bool = False,
         ref_kv_cache: Optional[dict] = None,
+        joint_prediction=None,
     ):
         """``ref_latents``: clean reference latents appended after the text at
         t=0 (edit LoRAs; the base model never saw them). ``isolate_refs``:
@@ -438,7 +452,11 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
         joint_mask = isolate_split = None
         if num_ref and isolate_refs:
             key_valid = torch.cat((live_valid, ref_valid), 1)
-            if bool(key_valid.all()):
+            if (joint_prediction is not None and joint_prediction.accelerated
+                    and getattr(self, "_joint_flash", False)):
+                joint_mask = key_valid[:, None, None, :]
+                isolate_split = num_live
+            elif bool(key_valid.all()):
                 # no padding anywhere: isolation as two unmasked flash calls
                 isolate_split = num_live
             else:
@@ -469,20 +487,28 @@ class MossImageTransformer(nn.Module, OstrisModelMixin):
 
         capture = ref_kv_cache is not None and not reuse_refs and num_ref > 0
         captured = {}
-        for index, layer in enumerate(self.layers):
-            if index in skip:
-                continue
-            if capture:
-                slot = []
-                x = layer(
-                    x, rope, modulation, joint_mask, isolate_split,
-                    (num_live, num_live + num_ref), slot,
-                )
-                captured[index] = slot[0]
-            elif reuse_refs:
-                x = layer(x, rope, modulation, joint_mask, kv_cache=ref_kv_cache["kv"][index])
-            else:
-                x = self._ckpt(layer, x, rope, modulation, joint_mask, isolate_split)
+        if joint_prediction is not None:
+            if ref_kv_cache is not None:
+                raise ValueError("MOSS-Image loop calls require live references")
+            x = joint_prediction.run(
+                self, self.layers, x, rope, modulation, joint_mask, (height, width),
+                isolate_split=isolate_split, skip=skip,
+            )
+        else:
+            for index, layer in enumerate(self.layers):
+                if index in skip:
+                    continue
+                if capture:
+                    slot = []
+                    x = layer(
+                        x, rope, modulation, joint_mask, isolate_split,
+                        (num_live, num_live + num_ref), slot,
+                    )
+                    captured[index] = slot[0]
+                elif reuse_refs:
+                    x = layer(x, rope, modulation, joint_mask, kv_cache=ref_kv_cache["kv"][index])
+                else:
+                    x = self._ckpt(layer, x, rope, modulation, joint_mask, isolate_split)
         if capture:
             ref_kv_cache["kv"] = captured
             ref_kv_cache["mask"] = ref_valid

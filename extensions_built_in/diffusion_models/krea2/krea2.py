@@ -49,6 +49,7 @@ from toolkit.accelerator import unwrap_model
 from toolkit.metadata import get_meta_for_safetensors
 from toolkit.memory_management import MemoryManager
 
+from ..joint_training.model import JointTrainingMixin
 from .src.mmdit import (
     DoubleSharedModulation,
     SimpleModulation,
@@ -141,7 +142,9 @@ def _load_mmdit_state_dict(name_or_path: str, filename: Optional[str]) -> dict:
     return load_file(path)
 
 
-class Krea2Model(QwenImageVAEHolderMixin, BaseModel):
+class Krea2Model(JointTrainingMixin, QwenImageVAEHolderMixin, BaseModel):
+    joint_label = "Krea 2"
+    joint_depth = 28
     arch = "krea2"
 
     def __init__(
@@ -599,6 +602,7 @@ class Krea2Model(QwenImageVAEHolderMixin, BaseModel):
             text_mask,
             ref_latents=ref_latents,
             isolate_refs=self.kv_cache,
+            **self.joint_prediction_options(timestep, latent_model_input.shape[0]),
         )
         return pred
 

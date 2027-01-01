@@ -13,6 +13,7 @@ from toolkit.network_mixins import (
     broadcast_and_multiply,
 )
 from toolkit.nora import NORA_MODES, NoraMode, apply_nora_init_
+from toolkit.util.anima_forward import anima_training_forward
 
 if TYPE_CHECKING:
     from toolkit.lora_special import LoRASpecialNetwork
@@ -172,7 +173,7 @@ class DoRAModule(ToolkitModuleMixin, ExtractableModuleMixin, torch.nn.Module):
             return self.org_forward(x, *args, **kwargs)
 
         compact = getattr(self, "_anima_rs_factorized", None)
-        if (compact is not None and self.training and torch.is_grad_enabled()
+        if (compact is not None and self.training and anima_training_forward()
                 and not args and not kwargs and x.ndim == 3 and x.dtype == self.org_module[0].weight.dtype):
             return compact(self, x)
 

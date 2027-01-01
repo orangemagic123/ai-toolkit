@@ -7,6 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from toolkit.network_mixins import ToolkitModuleMixin
+from toolkit.util.anima_forward import anima_training_forward
 
 from typing import TYPE_CHECKING, Union, List
 
@@ -385,7 +386,7 @@ class LokrModule(ToolkitModuleMixin, nn.Module):
     def add_to_base(self, x, base_out):
         """Factorized Linear residual, also usable after a fused base GEMM."""
         compact = getattr(self, "_anima_rs_factorized", None)
-        if compact is not None and self.training and torch.is_grad_enabled():
+        if compact is not None and self.training and anima_training_forward():
             return compact(self, x, base_out=base_out)
         A, w2a, w2b = self._get_delta_factors()
         # match the base path's compute dtype (usually bf16) rather than
@@ -446,9 +447,9 @@ class LokrModule(ToolkitModuleMixin, nn.Module):
 
     def _call_forward(self, x):
         compact = getattr(self, "_anima_rs_dora", None)
-        if compact is not None and self.training and torch.is_grad_enabled():
+        if compact is not None and self.training and anima_training_forward():
             return compact(self, x)
-        if getattr(self, "_anima_full_dora", False) and torch.is_grad_enabled():
+        if getattr(self, "_anima_full_dora", False) and anima_training_forward():
             return self._anima_dora_linear(x)
         if self._fast_linear and not self.weight_decompose:
             return self._call_forward_fast_linear(x)
