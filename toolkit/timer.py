@@ -12,8 +12,12 @@ class Timer:
         self.max_buffer = max_buffer
         self.timers = OrderedDict()
         self.active_timers = {}
-        self.current_timer = None  # Used for the context manager functionality
+        self._context_stack = []
         self._after_print_hooks = []
+
+    @property
+    def current_timer(self):
+        return self._context_stack[-1][0] if self._context_stack else None
 
     def start(self, timer_name):
         if timer_name not in self.timers:
@@ -48,6 +52,8 @@ class Timer:
         timing_dict = {}
         # sort by longest at top
         for timer_name, timings in sorted(self.timers.items(), key=lambda x: sum(x[1]), reverse=True):
+            if not timings:  # A cancelled scope may have no completed samples.
+                continue
             avg_time = sum(timings) / len(timings)
             
             if not is_ui:
@@ -62,20 +68,28 @@ class Timer:
     def reset(self):
         self.timers.clear()
         self.active_timers.clear()
+        self._context_stack.clear()
 
     def __call__(self, timer_name):
         """Enable the use of the Timer class as a context manager."""
-        self.current_timer = timer_name
+        # A nested scope can reuse the name of an active context or manual timer.
+        previous_start = self.active_timers.get(timer_name)
         self.start(timer_name)
+        self._context_stack.append((timer_name, previous_start))
         return self
 
     def __enter__(self):
         pass
 
     def __exit__(self, exc_type, exc_value, traceback):
-        if exc_type is None:
-            # No exceptions, stop the timer normally
-            self.stop(self.current_timer)
-        else:
-            # There was an exception, cancel the timer
-            self.cancel(self.current_timer)
+        if not self._context_stack:  # reset() discarded the open scopes.
+            return
+        timer_name, previous_start = self._context_stack.pop()
+        try:
+            if exc_type is None:
+                self.stop(timer_name)
+            else:
+                self.cancel(timer_name)
+        finally:
+            if previous_start is not None:
+                self.active_timers[timer_name] = previous_start

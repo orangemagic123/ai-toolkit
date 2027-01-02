@@ -1,6 +1,5 @@
 """Offline CPU tests for the decoder objective, including actual tiny VAE blocks."""
 
-from contextlib import nullcontext
 from dataclasses import replace
 from importlib.util import find_spec
 from types import SimpleNamespace as NS
@@ -21,6 +20,7 @@ from toolkit.lpl import DecoderLossConfig
 from toolkit.lpl.loss import DecoderLoss, inlier_mask
 from toolkit.models.v2.vae.flux2_kl import AutoEncoder, AutoEncoderParams
 from toolkit.samplers.custom_flowmatch_sampler import CustomFlowMatchEulerDiscreteScheduler
+from toolkit.timer import Timer
 
 
 OPTS = DecoderLossConfig(weight=1, crop_size=128, crops=1)
@@ -49,7 +49,7 @@ def trainer(config=None, lpl=None):
             scale_loss=lambda v: v)
     return NS(sd=sd, train_config=config or TrainConfig(dtype="float32", timestep_type="weighted"),
               device_torch="cpu", dfe=None, adapter=None, decoder_loss=lpl,
-              timer=lambda *_: nullcontext(), additional_logs={})
+              timer=Timer(), additional_logs={})
 
 
 def dense_reference(features, v, z, noise, sigma):
@@ -287,8 +287,10 @@ class TrainerIntegration(unittest.TestCase):
             aux = LoopSupervision()
             aux.bind(opt, torch.tensor([True, False]))
             aux.predictions = [a, b]
-            return SDTrainer.calculate_loss(tr, v, noise, noise, t, batch, mask_multiplier=mask,
-                                            loop_supervision=aux, **kw)
+            # Match the outer timing scope used by train_single_accumulation.
+            with tr.timer("calculate_loss"):
+                return SDTrainer.calculate_loss(tr, v, noise, noise, t, batch, mask_multiplier=mask,
+                                                loop_supervision=aux, **kw)
 
         baseline = run()
         term = lpl(v, z, noise, t, mask)
@@ -297,6 +299,9 @@ class TrainerIntegration(unittest.TestCase):
         tr.decoder_loss = Mock(wraps=lpl)
         actual = run()
         tr.decoder_loss.assert_called_once()
+        self.assertEqual(len(tr.timer.timers["calculate_loss"]), 2)
+        self.assertEqual(len(tr.timer.timers["decoder_loss"]), 1)
+        self.assertFalse(tr.timer.active_timers)
         self.assertAlmostEqual(tr.additional_logs["loss/lpl"], term.mean().item(), places=7)
         torch.testing.assert_close(actual, expected)
         got = torch.autograd.grad(actual, (v, a, b))
