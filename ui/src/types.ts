@@ -249,6 +249,10 @@ export interface AnimaOptimizationConfig {
 export interface TrainConfig {
   anima_optimizations?: Partial<AnimaOptimizationConfig>;
   anima_loop?: AnimaLoopConfig;
+  decoder_loss_weight?: number;
+  decoder_loss_sigma_max?: number;
+  decoder_loss_crop_size?: number;
+  decoder_loss_crops?: number;
   merge_network_on_save?: boolean;
   min_denoising_steps?: number;
   max_denoising_steps?: number;

@@ -29,6 +29,7 @@ import { isMac } from '@/helpers/basic';
 import CaptionSettings from './CaptionSettings';
 import LayerExclusions from './LayerExclusions';
 import AnimaLoop from './AnimaLoop';
+import DecoderLoss from './DecoderLoss';
 import AnimaOptimizations from './AnimaOptimizations';
 import TopKLoRA from './TopKLoRA';
 import { animaDepth, jointFamily } from '@/utils/animaLoop';
@@ -1267,6 +1268,10 @@ export default function SimpleJob({
         <AnimaLoop
           processConfig={jobConfig.config.process[0]}
           onChange={value => setJobConfig(value, 'config.process[0].train.anima_loop')}
+        />
+        <DecoderLoss
+          processConfig={jobConfig.config.process[0]}
+          onChange={(key, value) => setJobConfig(value, `config.process[0].train.${key}`)}
         />
         <div>
           {!isLlmModel && (

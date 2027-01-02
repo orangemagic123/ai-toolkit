@@ -22,6 +22,7 @@ import ErrorBoundary from '@/components/ErrorBoundary';
 import { apiClient } from '@/utils/api';
 import { animaLoopError } from '@/utils/animaLoop';
 import { animaOptimizationError } from '@/utils/animaOptimizations';
+import { decoderLossError } from '@/utils/decoderLoss';
 import { topkError } from '@/utils/topkLora';
 
 const isDev = process.env.NODE_ENV === 'development';
@@ -154,7 +155,7 @@ export default function TrainingForm() {
   const saveJob = async () => {
     if (status === 'saving') return;
     const error = jobConfig.config.process
-      .map(proc => topkError(proc) || animaLoopError(proc) || animaOptimizationError(proc))
+      .map(proc => topkError(proc) || animaLoopError(proc) || animaOptimizationError(proc) || decoderLossError(proc))
       .find(Boolean);
     if (error) {
       alert(error);

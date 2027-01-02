@@ -433,6 +433,9 @@ class BaseSDTrainProcess(BaseTrainProcess):
         #     is_xl=self.model_config.is_xl,
         # )
         o_dict['ss_output_name'] = self.job.name
+        lpl = getattr(self, 'decoder_loss_config', None)
+        if lpl is not None and lpl.weight:
+            o_dict['ss_decoder_loss_weight'] = str(lpl.weight)
 
         if self.trigger_word is not None:
             # just so auto1111 will pick it up

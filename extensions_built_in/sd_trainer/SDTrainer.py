@@ -19,6 +19,7 @@ from toolkit.data_transfer_object.data_loader import DataLoaderBatchDTO, FileIte
 from toolkit.dto import DTO
 from toolkit.guidance import get_targeted_guidance_loss, get_guidance_loss, GuidanceType
 from toolkit.image_utils import show_tensors, show_latents
+from toolkit.lpl import DecoderLossConfig
 from toolkit.ip_adapter import IPAdapter
 from toolkit.custom_adapter import CustomAdapter
 from toolkit.memory_management import sync_grad_transfers
@@ -53,6 +54,8 @@ class SDTrainer(BaseSDTrainProcess):
 
     def __init__(self, process_id: int, job, config: OrderedDict, **kwargs):
         super().__init__(process_id, job, config, **kwargs)
+        self.decoder_loss_config = DecoderLossConfig.from_train(self.train_config, self.model_config.arch)
+        self.decoder_loss = None
         self.assistant_adapter: Union['T2IAdapter', 'ControlNetModel', None]
         self.do_prior_prediction = False
         self.do_long_prompts = False
@@ -452,6 +455,33 @@ class SDTrainer(BaseSDTrainProcess):
                     pass
 
 
+        if self.decoder_loss_config.weight:
+            self._setup_decoder_loss()
+
+    def _setup_decoder_loss(self):
+        from dataclasses import replace
+        from toolkit.lpl.loss import DecoderLoss
+
+        cfg = self.decoder_loss_config
+        arch = self.model_config.arch
+        vae = self.accelerator.unwrap_model(self.sd.vae) if self.sd.vae is not None else None
+        self.decoder_loss = DecoderLoss(vae, arch, cfg, self.device_torch, self.training_seed)
+        # The RS planner is installed immediately after this hook. Keep its
+        # user-specified headroom in addition to the transient LPL workspace.
+        workspace = 0
+        if self.anima_options.enabled and self.anima_options.rs_memory:
+            workspace = cfg.workspace_mib(arch)
+            self.sd.anima_options = self.anima_options = replace(
+                self.anima_options, rs_reserve_mib=self.anima_options.rs_reserve_mib + workspace,
+            )
+        print_acc(f"[LPL] {arch} decoder weight={cfg.weight:g}, sigma <= {cfg.sigma_max:g}, "
+                  f"{cfg.crops} x {cfg.crop_size}px, extra RS allowance={workspace} MiB. "
+                  "Use latents cached with the same VAE.")
+
+    def done_hook(self):
+        self.decoder_loss = None
+        super().done_hook()
+
     def process_output_for_turbo(self, pred, noisy_latents, timesteps, noise, batch):
         # to process turbo learning, we make one big step from our current timestep to the end
         # we then denoise the prediction on that remaining step and target our loss to our target latents
@@ -557,6 +587,19 @@ class SDTrainer(BaseSDTrainProcess):
     ):
         loss_target = self.train_config.loss_target
         supervision = kwargs.get("loop_supervision")
+        decoder_loss = getattr(self, "decoder_loss", None)
+        if decoder_loss is not None and len(batch.latents) != len(noise_pred):
+            # Single-item batching and paired captions keep the original DTO.
+            # Match the clean rows to the current prediction without mutating it.
+            from copy import copy
+            batch = copy(batch)
+            count = len(batch.latents)
+            if len(noise_pred) not in (1, 2 * count):
+                raise ValueError("Decoder LPL cannot align this batch with its clean latent rows")
+            start = kwargs.get("batch_index", 0)
+            indices = [(start + i) % count for i in range(len(noise_pred))]
+            batch.latents = batch.latents[indices]
+            batch.loss_multiplier_list = [batch.loss_multiplier_list[i] for i in indices]
         is_reg = any(batch.get_is_reg_list())
         additional_loss = 0.0
 
@@ -592,6 +635,13 @@ class SDTrainer(BaseSDTrainProcess):
             if supervision is not None:
                 supervision.transform(lambda value: value * self.train_config.pred_scaler)
 
+        # Keep the primary flow prediction, original noise and full-resolution
+        # mask before loss-specific transforms (e.g. wavelet or x0). Deep
+        # supervision continues to mix only the ordinary training objective.
+        if decoder_loss is not None:
+            lpl_prediction, lpl_noise, lpl_mask = noise_pred, noise, mask_multiplier
+            if kwargs.get("unmasked_batch", False):
+                lpl_mask = None
         target = None
         dopsd_normal_target = None
 
@@ -660,6 +710,7 @@ class SDTrainer(BaseSDTrainProcess):
         elif prior_pred is not None and not self.train_config.do_prior_divergence:
             assert not self.train_config.train_turbo
             # matching adapter prediction
+            decoder_loss = None  # prior matching has no clean image target
             target = prior_pred
             if getattr(self.sd, 'dopsd_self_ref', False):
                 if isinstance(prior_pred, DTO) and prior_pred.get('audio') is not None:
@@ -1078,6 +1129,15 @@ class SDTrainer(BaseSDTrainProcess):
             loss = loss.mean([1, 2, 3, 4])
         else:
             loss = loss.mean([1, 2, 3])
+        if decoder_loss is not None:
+            with self.timer('decoder_loss'):
+                lpl = decoder_loss(
+                    lpl_prediction, batch.latents, lpl_noise, timesteps, lpl_mask,
+                    num_train_timesteps=self.sd.noise_scheduler.config.num_train_timesteps,
+                )
+                if lpl is not None:
+                    loss = loss + lpl
+                self.additional_logs["loss/lpl"] = 0.0 if lpl is None else lpl.detach().mean().item()
         # apply loss multiplier before prior loss
         # multiply by our mask
         try:
@@ -1743,7 +1803,10 @@ class SDTrainer(BaseSDTrainProcess):
         # clipping/stepping, including single-item and internally-backwarded losses.
         self._backward_scale = len(batch.file_items) / len(noisy_latents_list)
         reported_loss = None
-        for noisy_latents, noise, timesteps, conditioned_prompts, imgs, adapter_images, clip_images, mask_multiplier, prompt_2 in zip(
+        for batch_index, (
+                noisy_latents, noise, timesteps, conditioned_prompts, imgs,
+                adapter_images, clip_images, mask_multiplier, prompt_2,
+        ) in enumerate(zip(
                 noisy_latents_list,
                 noise_list,
                 timesteps_list,
@@ -1753,7 +1816,7 @@ class SDTrainer(BaseSDTrainProcess):
                 clip_images_list,
                 mask_multiplier_list,
                 prompt_2_list
-        ):
+        )):
 
             # if self.train_config.negative_prompt is not None:
             #     # add negative prompt
@@ -2322,7 +2385,11 @@ class SDTrainer(BaseSDTrainProcess):
                         doing_preservation = self.train_config.diff_output_preservation or self.train_config.blank_prompt_preservation
                         if doing_preservation and not do_inverted_masked_prior:
                             prior_to_calculate_loss = None
-                        
+                        if getattr(self, "decoder_loss", None) is not None:
+                            loop_args.update(
+                                batch_index=batch_index,
+                                unmasked_batch=batch.mask_tensor is None and watermark_mask is None,
+                            )
                         loss = self.calculate_loss(
                             noise_pred=noise_pred,
                             noise=noise,
