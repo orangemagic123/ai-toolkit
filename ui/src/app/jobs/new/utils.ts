@@ -2,6 +2,7 @@ import { GroupedSelectOption, JobConfig, SelectOption } from '@/types';
 import { ModelArch } from './options';
 import { objectCopy } from '@/utils/basic';
 import { animaDepth } from '@/utils/animaLoop';
+import { decoderLossKeys } from '@/utils/decoderLoss';
 
 const expandDatasetDefaults = (
   defaults: { [key: string]: any },
@@ -73,6 +74,9 @@ export const handleModelArchChange = (
   if (animaDepth(currentArchName) && !animaDepth(newArchName)) {
     setJobConfig(undefined, 'config.process[0].train.anima_loop');
     setJobConfig(undefined, 'config.process[0].train.anima_optimizations');
+    for (const key of decoderLossKeys) {
+      setJobConfig(undefined, `config.process[0].train.${key}`);
+    }
     const network = jobConfig.config.process[0].network;
     if (network?.type === 'topklora' || network?.topk_lora != null) {
       const next = { ...network };

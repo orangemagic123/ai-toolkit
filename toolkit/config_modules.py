@@ -440,6 +440,12 @@ class TrainConfig:
         self.noise_scheduler = kwargs.get('noise_scheduler', 'ddpm')
         self.anima_loop = kwargs.get('anima_loop')
         self.anima_optimizations = kwargs.get('anima_optimizations')
+        # Optional decoder feature loss. A zero weight keeps the original training path.
+        from toolkit.lpl import DecoderLossConfig
+        self.decoder_loss_weight = kwargs.get('decoder_loss_weight', DecoderLossConfig.weight)
+        self.decoder_loss_sigma_max = kwargs.get('decoder_loss_sigma_max', DecoderLossConfig.sigma_max)
+        self.decoder_loss_crop_size = kwargs.get('decoder_loss_crop_size', DecoderLossConfig.crop_size)
+        self.decoder_loss_crops = kwargs.get('decoder_loss_crops', DecoderLossConfig.crops)
         self.content_or_style: ContentOrStyleType = kwargs.get('content_or_style', 'balanced')
         self.content_or_style_reg: ContentOrStyleType = kwargs.get('content_or_style', 'balanced')
         self.steps: int = kwargs.get('steps', 1000)

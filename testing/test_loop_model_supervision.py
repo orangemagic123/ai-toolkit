@@ -61,12 +61,18 @@ def read(sd, args, step, opt, *, collect=True, edit=False):
     return y, aux
 
 
-def gradients(sd, args, step, opt, net, edit=False):
+def gradients(sd, args, step, opt, net, edit=False, lpl=None):
     y, aux = read(sd, args, step, opt, edit=edit)
     assert len(aux.predictions) == 1 and not aux.states
     assert y.shape == aux.predictions[0].shape == args[0].shape
     assert aux.mask.tolist() == [True, False]
     loss = aux.mix(y.float().square(), lambda v: v.float().square()).mean()
+    if lpl is not None:
+        mask = torch.ones_like(y[:, :1])
+        mask[:, :, 0] = 0
+        term = lpl(y, args[0].detach(), torch.zeros_like(y), args[1], mask)
+        assert term is not None and (term > 0).all() and term.requires_grad
+        loss = loss + term.mean()
     grads = torch.autograd.grad(loss, (args[0], *net.parameters()), allow_unused=True)
     assert any(g is not None and g.count_nonzero() for g in grads[1:])
     assert all(g is None or torch.isfinite(g).all() for g in grads)
@@ -197,6 +203,9 @@ class ModelExits(unittest.TestCase):
 
 
 class AdapterExits(unittest.TestCase):
+    def decoder_for(self, arch):
+        return None
+
     def test_trainer_update_with_cached_embeddings_and_watermark(self):
         for arch in ("anima", *ARCHES):
             with self.subTest(arch=arch):
@@ -232,6 +241,7 @@ class AdapterExits(unittest.TestCase):
                              decorator=None, do_guided_loss=False, do_prior_prediction=False, dfe=None,
                              network=sd.network, device_torch="cpu", timer=Mock(return_value=nullcontext()),
                              train_config=TrainConfig(dtype="float32", timestep_type="weighted"),
+                             decoder_loss=self.decoder_for(arch), additional_logs={},
                              process_general_training_batch=lambda _: (x, noise, times, ["a", "b"], None),
                              is_caching_text_embeddings=True, optimizer=torch.optim.SGD(params, lr=.01),
                              accelerator=NS(backward=lambda loss: loss.backward()))
@@ -254,6 +264,8 @@ class AdapterExits(unittest.TestCase):
                 self.assertEqual(len(losses), 1)
                 self.assertNotEqual(*losses[0])
                 self.assertEqual(result.item(), losses[0][1])
+                if trainer.decoder_loss is not None:
+                    self.assertGreater(trainer.additional_logs["loss/lpl"], 0)
                 self.assertEqual(sd.training_loop.seen, 2)
                 self.assertIn("supervised_batches=1 auxiliary_exits=2", sd.training_loop.report())
                 trainer.optimizer.step()
@@ -261,9 +273,11 @@ class AdapterExits(unittest.TestCase):
 
     def test_joint_adapter_matrix_with_live_image_references(self):
         for arch in ARCHES:
+            lpl = self.decoder_for(arch)
             for kind in ADAPTERS:
                 with self.subTest(arch=arch, kind=kind):
-                    sd, args = make(arch, kind, depth=8), data(arch)
+                    target = "all_linear" if lpl is not None and kind == "topk" else "cross_v"
+                    sd, args = make(arch, kind, depth=8, target=target), data(arch)
                     sd.is_edit = sd.kv_cache = True
                     refs = [[torch.randn(4, 2, 4)], []]
                     sd._batch_ref_latents_from_batch = sd._batch_ref_latents = lambda *a, **kw: refs
@@ -275,7 +289,7 @@ class AdapterExits(unittest.TestCase):
                         opt = replace(OPT, first_block=0, last_block=4, mode=mode,
                                       random_depth=True, backprop_passes=2)
                         sd.token_folding.direct = True
-                        ref = gradients(sd, args, 2, opt, sd.network, edit=True)
+                        ref = gradients(sd, args, 2, opt, sd.network, edit=True, lpl=lpl)
                         sd.token_folding.direct = False
                         calls = []
                         def plan(x, slots, groups, percent, bounded):
@@ -288,7 +302,7 @@ class AdapterExits(unittest.TestCase):
                             return memory.joint_checkpointed(fn, *a)
                         sd.joint_memory = NS(plan=plan, replay=selective)
                         sd.model._joint_flash = True  # packed path with CPU SDPA
-                        actual = gradients(sd, args, 2, opt, sd.network, edit=True)
+                        actual = gradients(sd, args, 2, opt, sd.network, edit=True, lpl=lpl)
                         self.assertTrue(calls)
                         torch.testing.assert_close(actual, ref, atol=5e-5, rtol=5e-5)
                     self.assertEqual(raw, (tuple(sd.model.state_dict()), tuple(sd.network.state_dict())))
@@ -300,12 +314,14 @@ class AdapterExits(unittest.TestCase):
 
     def check_anima(self, kind):
         torch.manual_seed(220)
+        lpl = self.decoder_for("anima")
         m = cosmos(dtype=torch.bfloat16)
         config = None if kind in ("topk", "hybrid") else NetworkConfig(
             type="lokr" if kind.startswith("lokr") else "lora", use_dora="dora" in kind,
             lokr_full_rank=True, lokr_factor=4, linear=4, linear_alpha=3)
+        target = "all_linear" if lpl is not None and kind == "topk" else "cross_v"
         with patch("testing.test_anima_topk_rs.model", return_value=m):
-            net = make_network(kind == "hybrid", "cross_v", cfg=config, depth=28).network
+            net = make_network(kind == "hybrid", target, cfg=config, depth=28).network
         sd, args = anima_sd(m), anima_data()
         m.gradient_checkpointing = True
         m._gradient_checkpointing_func = ordinary
@@ -320,7 +336,7 @@ class AdapterExits(unittest.TestCase):
         for mode, grid, start, end in cases:
             f.mode = grid
             opt = replace(OPT, mode=mode, first_block=start, last_block=end, random_depth=True, backprop_passes=2)
-            refs.append((opt, gradients(sd, args, 2, opt, net)))
+            refs.append((opt, gradients(sd, args, 2, opt, net, lpl=lpl)))
         f.direct = False
         train = NS(gradient_checkpointing=True, gradient_accumulation_steps=1)
         model = NS(compile=True, block_compile=True, compile_dynamic=True)
@@ -336,7 +352,7 @@ class AdapterExits(unittest.TestCase):
             f.mode = grid
             selective.reset_mock()
             with simulated_memory(plan, 5450):
-                actual = gradients(sd, args, 2, opt, net)
+                actual = gradients(sd, args, 2, opt, net, lpl=lpl)
             self.assertTrue(plan.bypass or plan.cached, logs)
             self.assertTrue(plan.bypass.isdisjoint(plan.cached))
             self.assertEqual(selective.call_count, len(plan.cached))
@@ -345,6 +361,14 @@ class AdapterExits(unittest.TestCase):
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         self.assertTrue(any("cache_self=0," not in line for line in logs if "loop_extra=" in line), logs)
         self.assertEqual(raw, (tuple(m.state_dict()), tuple(net.state_dict())))
+
+
+class DecoderAdapterExits(AdapterExits):
+    """Run the same checkpoint/replay matrix with LPL active on looped AND plain rows."""
+    def decoder_for(self, arch):
+        from testing.test_decoder_loss import decoder, OPTS
+        with torch.random.fork_rng(devices=[]):
+            return decoder(arch, 16 if arch == "anima" else 4, replace(OPTS, sigma_max=1))
 
 
 if __name__ == "__main__":

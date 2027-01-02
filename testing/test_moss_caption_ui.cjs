@@ -134,6 +134,60 @@ const JointTopK = loadModule('../ui/src/app/jobs/new/TopKLoRA.tsx', {
 }).default;
 const jointVariants = ['krea2', 'krea2:turbo', 'krea2:o_edit', 'krea2:o_edit_turbo',
   'moss_image', 'moss_image:base', 'moss_image:edit', 'moss_image:base_edit'];
+const lpl = loadModule('../ui/src/utils/decoderLoss.ts', { './animaLoop': animaLoop });
+const previousWeight = { current: 1 };
+const DecoderLoss = loadModule('../ui/src/app/jobs/new/DecoderLoss.tsx', {
+  react: { useRef: () => previousWeight },
+  '@/components/Card': 'section',
+  '@/components/formInputs': { NumberInput: 'number' },
+  '@/utils/animaLoop': animaLoop,
+  '@/utils/decoderLoss': lpl,
+}).default;
+for (const arch of ['anima', 'anima:2.9b', ...jointVariants]) {
+  const p = clone(defaultJobConfig.config.process[0]);
+  p.model.arch = arch;
+  p.datasets = [{ caption_format: 'moss_json', mask_watermarks: true }];
+  p.train.anima_loop = { ...animaLoop.defaultAnimaLoop, enabled: true, deep_supervision: true };
+  p.train.anima_optimizations = { enabled: true, rs_memory: true, rs_replay: true, rs_norm: true, rs_lora: true };
+  const loop = clone(p.train.anima_loop);
+  const rs = clone(p.train.anima_optimizations);
+  previousWeight.current = 1;
+  const render = () => DecoderLoss({ processConfig: p, onChange: (key, value) => { p.train[key] = value; } });
+  assert.equal(render().props.toggled, false);
+  assert.equal(lpl.decoderLossError(p), null);
+  render().props.onToggle(true);
+  const savedLpl = YAML.parse(YAML.stringify(p)).train;
+  for (const key of lpl.decoderLossKeys) {
+    assert.equal(savedLpl[key], key === 'decoder_loss_weight' ? 1 : lpl.decoderLossDefaults[key]);
+  }
+  const inputs = () => elements(render()).filter(n => n.type === 'number').map(n => n.props);
+  assert.deepEqual(inputs().map(i => i.value), [1, .5, 512, 2]);
+  const help = JSON.stringify(render().props.children);
+  assert.match(help, /Auto Mask Watermarks/);
+  assert.match(help, /겹치지 않습니다/);
+  assert.match(help, arch.startsWith('moss_image') ? /FLUX\.2/ : /Qwen-Image/);
+  [.5, .75, 384, 1].forEach((v, i) => inputs()[i].onChange(v));
+  assert.deepEqual(inputs().map(i => i.value), [.5, .75, 384, 1]);
+  assert.equal(lpl.decoderLossError(clone(p)), null);
+  assert.deepEqual(p.train.anima_loop, loop);
+  assert.deepEqual(p.train.anima_optimizations, rs);
+  for (const [key, value] of [
+    ['weight', -1], ['weight', true], ['weight', null], ['weight', NaN], ['weight', Infinity],
+    ['sigma_max', 0], ['sigma_max', 1.1], ['crop_size', 127], ['crop_size', 145], ['crops', 0], ['crops', 1.5],
+  ]) {
+    const bad = clone(p);
+    bad.train['decoder_loss_' + key] = value;
+    assert.ok(lpl.decoderLossError(bad), key);
+  }
+  render().props.onToggle(false);
+  assert.equal(p.train.decoder_loss_weight, 0);
+  render().props.onToggle(true);
+  assert.equal(p.train.decoder_loss_weight, .5);
+  p.model.arch = 'flux';
+  assert.equal(render(), null);
+  assert.ok(lpl.decoderLossError(p));
+}
+console.log('Decoder LPL controls, validation, watermark and loop hints passed');
 for (const arch of jointVariants) {
   const moss = arch.startsWith('moss');
   const depth = moss ? 42 : 28;
@@ -627,13 +681,19 @@ assert.equal(rsInput('fold_dense_tail'), undefined);
 rsProc.model.arch = 'anima:2.9b';
 assert.equal(foldSelect(), undefined);
 const { handleModelArchChange } = loadModule('../ui/src/app/jobs/new/utils.ts', {
-  '@/utils/animaLoop': animaLoop, '@/utils/basic': { objectCopy: clone },
+  '@/utils/animaLoop': animaLoop, '@/utils/basic': { objectCopy: clone }, '@/utils/decoderLoss': lpl,
 });
 foldProc.sample = { samples: [] };
 const changed = {};
 handleModelArchChange([{ name: 'anima' }, { name: 'anima:2.9b' }], 'anima', 'anima:2.9b', foldJob,
   (value, key) => { changed[key] = value; });
 assert.equal(changed['config.process[0].train.anima_optimizations.fold_mode'], 'off');
+handleModelArchChange([{ name: 'anima' }, { name: 'flux' }], 'anima', 'flux', foldJob,
+  (value, key) => { changed[key] = value; });
+for (const key of Object.keys(lpl.decoderLossDefaults)) {
+  assert.ok(Object.hasOwn(changed, 'config.process[0].train.' + key));
+  assert.equal(changed['config.process[0].train.' + key], undefined);
+}
 console.log('Anima Fold UI: legacy, enable, route, tail, validation, migration, arch switch and off passed');
 let formDataset = clone(defaultDatasetConfig);
 const train = clone(defaultJobConfig.config.process[0].train);
